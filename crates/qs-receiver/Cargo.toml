@@ -1,0 +1,27 @@
+[package]
+name = "qs-receiver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "quicstreamer-rx"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures.workspace = true
+iroh.workspace = true
+qs-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+webbrowser.workspace = true
+
+[dev-dependencies]
+tower = "0.5"

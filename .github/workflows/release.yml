@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-receiver:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: quicstreamer-rx-macos-arm64
+            bin: quicstreamer-rx
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: quicstreamer-rx-macos-x64
+            bin: quicstreamer-rx
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: quicstreamer-rx-windows-x64.exe
+            bin: quicstreamer-rx.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: quicstreamer-rx-linux-x64
+            bin: quicstreamer-rx
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build qs-receiver
+        run: cargo build --release -p qs-receiver --target ${{ matrix.target }}
+      - name: Stage artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+
+  build-linux-host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install GStreamer development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            pkg-config
+      - uses: Swatinem/rust-cache@v2
+      - name: Build quicstreamer-host
+        run: cargo build --release -p qs-sender
+      - name: Stage artifact
+        run: |
+          mkdir -p dist
+          cp target/release/quicstreamer-host dist/quicstreamer-host-linux-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quicstreamer-host-linux-x64
+          path: dist/quicstreamer-host-linux-x64
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-receiver, build-linux-host]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          gh release create "${GITHUB_REF_NAME}" --repo "${GH_REPO}" * --generate-notes --title "${GITHUB_REF_NAME}"

@@ -1,0 +1,19 @@
+[package]
+name = "qs-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+iroh-base.workspace = true
+postcard.workspace = true
+serde.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+[dev-dependencies]
+rand.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util"] }

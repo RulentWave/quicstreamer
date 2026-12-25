@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QuicStreamer</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header id="toolbar" class="toolbar">
+    <div class="brand">QuicStreamer</div>
+    <input id="ticket-input" type="text" placeholder="Paste session ticket (qst1_...)" autocomplete="off" spellcheck="false" />
+    <input id="name-input" type="text" placeholder="Name" maxlength="64" autocomplete="off" />
+    <button id="connect-btn" class="primary">Connect</button>
+    <span id="status-badge" class="badge disconnected">Disconnected</span>
+    <div class="spacer"></div>
+    <div class="audio-controls">
+      <button id="mute-btn" title="Mute / Unmute">Vol</button>
+      <input id="volume-slider" type="range" min="0" max="1" step="0.05" value="1" />
+    </div>
+    <button id="stats-btn" title="Toggle stats overlay (H)">Stats</button>
+    <button id="fullscreen-btn" title="Fullscreen (F)">Full</button>
+  </header>
+
+  <main id="stage" class="stage">
+    <canvas id="video-canvas"></canvas>
+
+    <div id="empty-state" class="empty-state">
+      <div class="card">
+        <h1>Ready to watch</h1>
+        <p>Paste the host's <code>qst1_...</code> session ticket above and click <strong>Connect</strong>.</p>
+        <p class="hint">Ultra-low-latency WebCodecs playback &middot; Press <code>H</code> for stats, <code>F</code> for fullscreen.</p>
+      </div>
+    </div>
+
+    <button id="audio-unlock-btn" class="audio-unlock hidden">Click to enable audio</button>
+
+    <aside id="stats-hud" class="stats-hud hidden">
+      <div><span>Codec</span><strong id="st-codec">—</strong></div>
+      <div><span>Video</span><strong id="st-res">—</strong></div>
+      <div><span>FPS</span><strong id="st-fps">—</strong></div>
+      <div><span>RTT</span><strong id="st-rtt">—</strong></div>
+      <div><span>Loss</span><strong id="st-loss">—</strong></div>
+      <div><span>Jitter</span><strong id="st-jitter">—</strong></div>
+      <div><span>Recv</span><strong id="st-recv">—</strong></div>
+      <div><span>Host BR</span><strong id="st-host-br">—</strong></div>
+      <div><span>Viewers</span><strong id="st-viewers">—</strong></div>
+      <div><span>Dropped</span><strong id="st-dropped">—</strong></div>
+    </aside>
+  </main>
+
+  <script src="/player.js"></script>
+</body>
+</html>
