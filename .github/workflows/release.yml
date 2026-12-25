@@ -14,14 +14,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: quicstreamer-rx-macos-arm64
-            bin: quicstreamer-rx
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact: quicstreamer-rx-macos-x64
-            bin: quicstreamer-rx
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: quicstreamer-rx-windows-x64.exe
@@ -49,6 +41,30 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
 
+  build-receiver-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build qs-receiver (arm64 & x64)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release -p qs-receiver --target aarch64-apple-darwin
+          cargo build --release -p qs-receiver --target x86_64-apple-darwin
+      - name: Stage artifacts
+        run: |
+          mkdir -p dist
+          cp target/aarch64-apple-darwin/release/quicstreamer-rx dist/quicstreamer-rx-macos-arm64
+          cp target/x86_64-apple-darwin/release/quicstreamer-rx dist/quicstreamer-rx-macos-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quicstreamer-rx-macos
+          path: dist/quicstreamer-rx-macos-*
+
   build-linux-host:
     runs-on: ubuntu-latest
     steps:
@@ -75,7 +91,7 @@ jobs:
 
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-receiver, build-linux-host]
+    needs: [build-receiver, build-receiver-macos, build-linux-host]
     runs-on: ubuntu-latest
     permissions:
       contents: write
