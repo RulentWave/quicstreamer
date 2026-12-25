@@ -51,7 +51,7 @@ test("PcmRingProcessor handles push, bounds, drift crossfade, underrun, and rese
   const p = new Proc();
 
   // Short right channel must fall back to left instead of writing NaN.
-  const left = new Float32Array(1200).fill(0.5);
+  const left = new Float32Array(3000).fill(0.5);
   const right = new Float32Array(100).fill(0.25);
   p.port.onmessage({ data: { type: "push", left, right } });
   const outL = new Float32Array(128);
@@ -61,30 +61,30 @@ test("PcmRingProcessor handles push, bounds, drift crossfade, underrun, and rese
   assert.equal(outR[50], 0.25);
   assert.equal(outR[120], 0.5);
 
-  // Trigger drift trim (>3840 samples -> trimmed to 1440 with crossfade).
+  // Trigger drift trim (>6720 samples -> trimmed to 3360 with crossfade).
   const big = new Float32Array(4000).fill(1.0);
   p.port.onmessage({ data: { type: "push", left: big, right: big } });
-  assert.equal(p.buffered, 1440);
+  assert.equal(p.buffered, 3360);
   assert.ok(p.left[p.readPos] >= 0.4 && p.left[p.readPos] <= 1.0);
 
-  // Overflow past capacity (>9600 samples) clamps cleanly without negative or runaway buffer.
-  const huge = new Float32Array(12000).fill(0.75);
+  // Overflow past capacity (>14400 samples) clamps cleanly without negative or runaway buffer.
+  const huge = new Float32Array(18000).fill(0.75);
   p.port.onmessage({ data: { type: "push", left: huge, right: huge } });
-  assert.equal(p.buffered, 1440);
+  assert.equal(p.buffered, 3360);
 
   // Reset clears buffer completely.
   p.port.onmessage({ data: { type: "reset" } });
   assert.equal(p.buffered, 0);
   assert.equal(p.playing, false);
 
-  // Wrap-around drift crossfade across capacity boundary (9600).
-  const chunk = new Float32Array(3000).fill(0.2);
+  // Wrap-around drift crossfade across capacity boundary (14400).
+  const chunk = new Float32Array(5000).fill(0.2);
   p.port.onmessage({ data: { type: "push", left: chunk, right: chunk } });
   const drainL = new Float32Array(128);
   const drainR = new Float32Array(128);
-  for (let i = 0; i < 20; i++) p.process([], [[drainL, drainR]]);
-  p.port.onmessage({ data: { type: "push", left: new Float32Array(8000).fill(0.8), right: new Float32Array(8000).fill(0.8) } });
-  assert.equal(p.buffered, 1440);
+  for (let i = 0; i < 30; i++) p.process([], [[drainL, drainR]]);
+  p.port.onmessage({ data: { type: "push", left: new Float32Array(12000).fill(0.8), right: new Float32Array(12000).fill(0.8) } });
+  assert.equal(p.buffered, 3360);
 });
 
 test("player.js closes newly created decoder if configure throws", () => {
@@ -133,17 +133,17 @@ test("player.js always closes VideoFrame and AudioData even when callbacks throw
 test("PcmRingProcessor scales buffer thresholds from worklet sampleRate", () => {
   const Proc44 = loadWorkletClass(44100);
   const p44 = new Proc44();
-  assert.equal(p44.capacity, 8820);
-  assert.equal(p44.prefillTarget, 882);
-  assert.equal(p44.maxBuffered, 3528);
-  assert.equal(p44.trimTarget, 1323);
+  assert.equal(p44.capacity, 13230);
+  assert.equal(p44.prefillTarget, 2646);
+  assert.equal(p44.maxBuffered, 6174);
+  assert.equal(p44.trimTarget, 3087);
 
   const Proc16 = loadWorkletClass(16000);
   const p16 = new Proc16();
-  assert.equal(p16.capacity, 3200);
-  assert.equal(p16.prefillTarget, 320);
-  assert.equal(p16.maxBuffered, 1280);
-  assert.equal(p16.trimTarget, 480);
+  assert.equal(p16.capacity, 4800);
+  assert.equal(p16.prefillTarget, 960);
+  assert.equal(p16.maxBuffered, 2240);
+  assert.equal(p16.trimTarget, 1120);
 });
 
 test("player.js audio failure policy backs off, caps to failed, ignores stale gen, and detects sample-rate changes", () => {

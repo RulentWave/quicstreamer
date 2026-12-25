@@ -7,10 +7,10 @@ class PcmRingProcessor extends AudioWorkletProcessor {
     const sr =
       typeof sampleRate === "number" && sampleRate > 0 ? sampleRate : 48000;
     this.sampleRate = sr;
-    this.capacity = Math.round(sr * 0.2); // 200ms
-    this.prefillTarget = Math.round(sr * 0.02); // 20ms prefill
-    this.maxBuffered = Math.round(sr * 0.08); // 80ms cap before trimming
-    this.trimTarget = Math.round(sr * 0.03); // 30ms target after trim
+    this.capacity = Math.round(sr * 0.3); // 300ms
+    this.prefillTarget = Math.round(sr * 0.06); // 60ms prefill (3x 20ms Opus frames)
+    this.maxBuffered = Math.round(sr * 0.14); // 140ms cap before trimming
+    this.trimTarget = Math.round(sr * 0.07); // 70ms target after trim
     this.left = new Float32Array(this.capacity);
     this.right = new Float32Array(this.capacity);
     this.readPos = 0;

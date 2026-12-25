@@ -720,7 +720,9 @@ impl AudioPipeline {
     ) -> Result<Self> {
         let pipeline = gst::Pipeline::new();
         let queue = gst::ElementFactory::make("queue")
-            .property("max-size-time", 40_000_000u64)
+            .property("max-size-buffers", 0u32)
+            .property("max-size-bytes", 0u32)
+            .property("max-size-time", 200_000_000u64)
             .property_from_str("leaky", "downstream")
             .build()
             .context("failed to create audio queue")?;
@@ -753,7 +755,7 @@ impl AudioPipeline {
         let appsink = AppSink::builder()
             .name("audio_sink")
             .sync(false)
-            .max_buffers(4)
+            .max_buffers(16)
             .drop(true)
             .build();
 

@@ -29,9 +29,10 @@ const STYLE_CSS: &str = include_str!("../ui/style.css");
 const PLAYER_JS: &str = include_str!("../ui/player.js");
 const AUDIO_WORKLET_JS: &str = include_str!("../ui/audio-worklet.js");
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
-/// Tight per-track queues keeping total queued receiver latency strictly `<100ms`.
+/// Tight per-track queues keeping video latency `<100ms` while giving audio enough headroom
+/// to avoid silent drops during brief video-frame WebSocket bursts.
 const VIDEO_QUEUE_CAP: usize = 4;
-const AUDIO_QUEUE_CAP: usize = 4;
+const AUDIO_QUEUE_CAP: usize = 24;
 
 /// Loopback Host & Origin validation policy for the local control HTTP/WS server.
 #[derive(Debug, Clone)]
