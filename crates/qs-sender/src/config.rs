@@ -5,19 +5,6 @@ use qs_proto::{AbrConfig, VideoCodec};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const DEFAULT_EXCLUDED_APPS: &[&str] = &[
-    "discord",
-    "vesktop",
-    "webcord",
-    "armcord",
-    "teamspeak",
-    "mumble",
-    "element",
-    "telegram",
-    "signal",
-    "quicstreamer",
-];
-
 pub const MIN_FPS: u32 = 1;
 pub const MAX_FPS: u32 = 240;
 pub const MIN_VIDEO_BITRATE_KBPS: u32 = 100;
@@ -32,9 +19,10 @@ pub const MAX_H264_DIM: u32 = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioMode {
-    ExcludeApps,
-    SingleApp,
+    #[serde(alias = "exclude_apps", alias = "single_app")]
+    Prompt,
     SystemMonitor,
+    Target,
     Disabled,
 }
 
@@ -97,8 +85,8 @@ pub enum ConfigValidationError {
     InvalidAudioBitrate(u32),
     #[error("opus_frame_ms ({0}) must be one of 5, 10, 20, 40, 60")]
     InvalidOpusFrameMs(u16),
-    #[error("audio_mode 'single_app' requires a non-empty audio_app")]
-    MissingAudioApp,
+    #[error("audio_mode 'target' requires a non-empty audio_target")]
+    MissingAudioTarget,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,8 +100,7 @@ pub struct HostConfig {
     pub min_bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
     pub audio_mode: AudioMode,
-    pub excluded_apps: Vec<String>,
-    pub audio_app: Option<String>,
+    pub audio_target: Option<String>,
     pub audio_bitrate_bps: u32,
     pub opus_frame_ms: u16,
     pub restore_token: Option<String>,
@@ -129,9 +116,8 @@ impl Default for HostConfig {
             start_bitrate_kbps: 6_000,
             min_bitrate_kbps: 1_500,
             max_bitrate_kbps: 14_000,
-            audio_mode: AudioMode::ExcludeApps,
-            excluded_apps: DEFAULT_EXCLUDED_APPS.iter().map(|s| (*s).into()).collect(),
-            audio_app: None,
+            audio_mode: AudioMode::Prompt,
+            audio_target: None,
             audio_bitrate_bps: 128_000,
             opus_frame_ms: 20,
             restore_token: None,
@@ -147,8 +133,7 @@ pub struct ValidatedHostConfig {
     pub fps: u32,
     pub abr: AbrConfig,
     pub audio_mode: AudioMode,
-    pub excluded_apps: Vec<String>,
-    pub audio_app: Option<String>,
+    pub audio_target: Option<String>,
     pub audio_bitrate_bps: u32,
     pub opus_frame_ms: OpusFrameMs,
     pub restore_token: Option<String>,
@@ -191,14 +176,14 @@ impl HostConfig {
             ));
         }
         let opus_frame_ms = OpusFrameMs::try_from_u16(self.opus_frame_ms)?;
-        let audio_app = self
-            .audio_app
+        let audio_target = self
+            .audio_target
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        if self.audio_mode == AudioMode::SingleApp && audio_app.is_none() {
-            return Err(ConfigValidationError::MissingAudioApp);
+        if self.audio_mode == AudioMode::Target && audio_target.is_none() {
+            return Err(ConfigValidationError::MissingAudioTarget);
         }
 
         let abr = AbrConfig::new(
@@ -215,8 +200,7 @@ impl HostConfig {
             fps: self.fps,
             abr,
             audio_mode: self.audio_mode,
-            excluded_apps: self.excluded_apps.clone(),
-            audio_app,
+            audio_target,
             audio_bitrate_bps: self.audio_bitrate_bps,
             opus_frame_ms,
             restore_token: self.restore_token.clone(),
@@ -316,9 +300,8 @@ mod tests {
             start_bitrate_kbps: 8000,
             min_bitrate_kbps: 2000,
             max_bitrate_kbps: 18000,
-            audio_mode: AudioMode::SingleApp,
-            excluded_apps: vec!["discord".into()],
-            audio_app: Some("Hollow Knight".into()),
+            audio_mode: AudioMode::Target,
+            audio_target: Some("easyeffects_sink".into()),
             audio_bitrate_bps: 160_000,
             opus_frame_ms: 20,
             restore_token: Some("tok123".into()),
@@ -398,9 +381,14 @@ mod tests {
         }
         {
             let mut c = d.clone();
-            c.audio_mode = AudioMode::SingleApp;
-            c.audio_app = Some("   ".into());
+            c.audio_mode = AudioMode::Target;
+            c.audio_target = Some("   ".into());
             assert!(c.validate().is_err());
         }
+        // Legacy configs with `exclude_apps` or `single_app` deserialize cleanly to `Prompt`.
+        let legacy: HostConfig = toml::from_str("audio_mode = \"exclude_apps\"\n").unwrap();
+        assert_eq!(legacy.audio_mode, AudioMode::Prompt);
+        let legacy_single: HostConfig = toml::from_str("audio_mode = \"single_app\"\n").unwrap();
+        assert_eq!(legacy_single.audio_mode, AudioMode::Prompt);
     }
 }

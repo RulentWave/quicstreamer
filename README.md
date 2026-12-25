@@ -16,7 +16,7 @@ Ultra-low-latency (<100ms) P2P gaming and screen streaming from **Linux (Wayland
   - Auto-reconnects on transient network drops and exposes live stats (`H`) and fullscreen (`F` or double-click).
 - **`qs-sender` (`quicstreamer-host`)** — Linux host binary:
   - `xdg-desktop-portal` ScreenCast picker via `zbus` (monitor or window, embedded cursor, persistent `restore_token`).
-  - Selective PipeWire audio via `pw-dump` + `pw-link`: capture all desktop audio **minus excluded voice apps** (Discord/Vesktop/etc. so viewers don't hear their own echo), capture a **single app**, or capture the full system sink.
+  - Direct PipeWire audio source picker via `pw-dump` + `pipewiresrc` `target-object`: pick any output sink monitor, running app stream, virtual/hardware audio source, or video-only (`--no-audio`).
   - GStreamer 1.28 hardware encoding (`vaav1enc` primary, `vah264enc` fallback, `opusenc` 20ms with inband FEC) with live bitrate control, instant PLI keyframes, and dynamic AV1 <-> H.264 switching.
 
 ## Quickstart
@@ -27,7 +27,7 @@ Ultra-low-latency (<100ms) P2P gaming and screen streaming from **Linux (Wayland
 cargo run --release -p qs-sender
 ```
 
-1. Pick an audio mode in the interactive prompt (default `[1]` excludes Discord/Vesktop/voice apps automatically).
+1. Pick a PipeWire audio source in the interactive prompt (output sink monitor, running app, audio source, or video-only).
 2. Choose your monitor or window in the KDE ScreenCast portal dialog.
 3. Copy the printed `qst1_...` session ticket (also copied via `wl-copy` if installed) and send it to your viewer(s).
 
@@ -38,9 +38,10 @@ quicstreamer-host \
   --codec av1 \
   --width 1920 --height 1080 --fps 60 \
   --start-bitrate 6000 --min-bitrate 1500 --max-bitrate 14000 \
-  --audio-mode exclude \
-  --exclude-app discord --exclude-app vesktop
+  --audio-target "Easy Effects Sink"
 ```
+
+You can also pass `--audio-default-sink` to capture the default output sink monitor without prompting, or `--no-audio` for video only.
 
 To force the monitor/window picker again (ignoring saved `restore_token`):
 

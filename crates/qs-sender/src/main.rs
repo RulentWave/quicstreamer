@@ -22,7 +22,8 @@ mod linux_main {
     use clap::{Parser, ValueEnum};
     use qs_proto::{AudioCodec, AudioConfig, MediaKind, VideoCodec, VideoConfig};
     use qs_sender::audio_pw::{
-        AudioSelection, default_capture_node_name, list_playback_apps, spawn_audio_link_manager,
+        AudioNodeKind, AudioSelection, AudioTargetNode, default_capture_node_name,
+        find_audio_node_index, list_audio_nodes, resolve_audio_target,
     };
     use qs_sender::config::{AudioMode, HostConfig};
     use qs_sender::pipeline::{
@@ -41,14 +42,6 @@ mod linux_main {
     enum CodecArg {
         Av1,
         H264,
-    }
-
-    #[derive(Debug, Clone, Copy, ValueEnum)]
-    enum AudioModeArg {
-        Exclude,
-        App,
-        System,
-        None,
     }
 
     #[derive(Debug, Parser)]
@@ -73,12 +66,15 @@ mod linux_main {
         min_bitrate: Option<u32>,
         #[arg(long)]
         max_bitrate: Option<u32>,
-        #[arg(long, value_enum)]
-        audio_mode: Option<AudioModeArg>,
-        #[arg(long)]
-        audio_app: Option<String>,
-        #[arg(long = "exclude-app")]
-        exclude_apps: Vec<String>,
+        /// PipeWire sink monitor, running app, or source (id, serial, name, or substring).
+        #[arg(long, conflicts_with_all = ["audio_default_sink", "no_audio"])]
+        audio_target: Option<String>,
+        /// Capture the default system output sink monitor without prompting.
+        #[arg(long, conflicts_with_all = ["audio_target", "no_audio"])]
+        audio_default_sink: bool,
+        /// Disable audio (video only) without prompting.
+        #[arg(long, conflicts_with_all = ["audio_target", "audio_default_sink"])]
+        no_audio: bool,
         #[arg(long)]
         repick: bool,
         #[arg(long)]
@@ -87,42 +83,28 @@ mod linux_main {
 
     fn apply_audio_selection(cfg: &mut HostConfig, sel: &AudioSelection) {
         match sel {
-            AudioSelection::ExcludeApps(apps) => {
-                cfg.audio_mode = AudioMode::ExcludeApps;
-                cfg.excluded_apps = apps.clone();
-            }
-            AudioSelection::SingleApp(target) => {
-                cfg.audio_mode = AudioMode::SingleApp;
-                cfg.audio_app = Some(target.clone());
-            }
-            AudioSelection::SystemMonitor => {
+            AudioSelection::DefaultSinkMonitor => {
                 cfg.audio_mode = AudioMode::SystemMonitor;
+                cfg.audio_target = None;
+            }
+            AudioSelection::Target { target_object, .. } => {
+                cfg.audio_mode = AudioMode::Target;
+                cfg.audio_target = Some(target_object.clone());
             }
             AudioSelection::Disabled => {
                 cfg.audio_mode = AudioMode::Disabled;
+                cfg.audio_target = None;
             }
         }
     }
 
     struct AudioRuntime {
-        link_shutdown_tx: watch::Sender<bool>,
-        link_task: Option<tokio::task::JoinHandle<()>>,
         audio_pipe: Option<AudioPipeline>,
         audio_rx: Option<mpsc::Receiver<EncodedAudioFrame>>,
     }
 
     impl AudioRuntime {
         async fn stop(&mut self) {
-            let _ = self.link_shutdown_tx.send(true);
-            if let Some(task) = self.link_task.take() {
-                let abort = task.abort_handle();
-                if tokio::time::timeout(Duration::from_secs(2), task)
-                    .await
-                    .is_err()
-                {
-                    abort.abort();
-                }
-            }
             if let Some(pipe) = self.audio_pipe.take() {
                 pipe.stop().await;
             }
@@ -130,29 +112,62 @@ mod linux_main {
         }
     }
 
+    fn format_audio_node_line(node: &AudioTargetNode) -> String {
+        match node.kind {
+            AudioNodeKind::App => {
+                let bin = node
+                    .binary
+                    .as_deref()
+                    .map(|b| format!(" [{b}]"))
+                    .unwrap_or_default();
+                format!("[{}] {}{}", node.kind.label(), node.display_name, bin)
+            }
+            AudioNodeKind::Sink | AudioNodeKind::Source => {
+                format!(
+                    "[{}] {} ({})",
+                    node.kind.label(),
+                    node.display_name,
+                    node.name
+                )
+            }
+        }
+    }
+
+    fn selection_label(sel: &AudioSelection) -> String {
+        match sel {
+            AudioSelection::DefaultSinkMonitor => "Default system output sink (monitor)".into(),
+            AudioSelection::Target { label, .. } => label.clone(),
+            AudioSelection::Disabled => "Disabled (video only)".into(),
+        }
+    }
+
     async fn interactive_audio_picker(
         capture_node_name: &str,
         cfg: &HostConfig,
     ) -> Result<AudioSelection> {
-        let apps = list_playback_apps(capture_node_name)
+        let nodes = list_audio_nodes(capture_node_name)
             .await
             .unwrap_or_default();
-        println!("\n=== Audio Capture Selection ===");
-        println!(
-            "  [1] Desktop audio minus excluded apps ({})",
-            cfg.excluded_apps.join(", ")
-        );
-        println!("  [2] Full system output sink (may echo voice calls)");
-        println!("  [3] No audio (video only)");
-        for (i, app) in apps.iter().enumerate() {
-            let bin = app
-                .binary
-                .as_deref()
-                .map(|b| format!(" [{b}]"))
-                .unwrap_or_default();
-            println!("  [{}] Only: {}{}", i + 4, app.app_name, bin);
+        let default_opt = cfg
+            .audio_target
+            .as_deref()
+            .and_then(|q| find_audio_node_index(&nodes, q))
+            .map(|i| i + 2)
+            .unwrap_or_else(|| {
+                if cfg.audio_mode == AudioMode::Disabled {
+                    0
+                } else {
+                    1
+                }
+            });
+
+        println!("\n=== Audio Source Selection ===");
+        println!("  [0] No audio (video only)");
+        println!("  [1] Default system output sink (monitor)");
+        for (i, node) in nodes.iter().enumerate() {
+            println!("  [{}] {}", i + 2, format_audio_node_line(node));
         }
-        print!("Select option [1]: ");
+        print!("Select option [{default_opt}]: ");
         io::stdout().flush()?;
 
         let line = tokio::task::spawn_blocking(|| {
@@ -162,23 +177,23 @@ mod linux_main {
         })
         .await?;
         let choice = line.trim();
-        if choice.is_empty() || choice == "1" {
-            return Ok(AudioSelection::ExcludeApps(cfg.excluded_apps.clone()));
-        }
-        if choice == "2" {
-            return Ok(AudioSelection::SystemMonitor);
-        }
-        if choice == "3" {
-            return Ok(AudioSelection::Disabled);
-        }
-        if let Ok(n) = choice.parse::<usize>()
-            && n >= 4
-            && let Some(app) = apps.get(n - 4)
-        {
-            return Ok(AudioSelection::SingleApp(app.app_name.clone()));
-        }
-        println!("Unrecognized choice; defaulting to excluded-apps mode.");
-        Ok(AudioSelection::ExcludeApps(cfg.excluded_apps.clone()))
+        let selected_idx = if choice.is_empty() {
+            default_opt
+        } else {
+            match choice.parse::<usize>() {
+                Ok(n) if n <= nodes.len() + 1 => n,
+                _ => {
+                    println!("Unrecognized choice; using default option [{default_opt}].");
+                    default_opt
+                }
+            }
+        };
+
+        Ok(match selected_idx {
+            0 => AudioSelection::Disabled,
+            1 => AudioSelection::DefaultSinkMonitor,
+            n => AudioSelection::from_node(&nodes[n - 2]),
+        })
     }
 
     async fn try_copy_to_clipboard(text: &str) -> bool {
@@ -278,28 +293,29 @@ mod linux_main {
         if let Some(b) = cli.max_bitrate {
             effective.max_bitrate_kbps = b;
         }
-        if !cli.exclude_apps.is_empty() {
-            effective.excluded_apps = cli.exclude_apps.clone();
-        }
-        if let Some(ref app) = cli.audio_app {
-            effective.audio_app = Some(app.clone());
-        }
-
         let capture_node_name = default_capture_node_name();
-        let audio_selection = match cli.audio_mode {
-            Some(AudioModeArg::Exclude) => {
-                AudioSelection::ExcludeApps(effective.excluded_apps.clone())
-            }
-            Some(AudioModeArg::App) => {
-                let target = effective
-                    .audio_app
-                    .clone()
-                    .context("--audio-app is required with --audio-mode app")?;
-                AudioSelection::SingleApp(target)
-            }
-            Some(AudioModeArg::System) => AudioSelection::SystemMonitor,
-            Some(AudioModeArg::None) => AudioSelection::Disabled,
-            None => interactive_audio_picker(&capture_node_name, &effective).await?,
+        let audio_selection = if cli.no_audio {
+            AudioSelection::Disabled
+        } else if cli.audio_default_sink {
+            AudioSelection::DefaultSinkMonitor
+        } else if let Some(ref query) = cli.audio_target {
+            let nodes = list_audio_nodes(&capture_node_name)
+                .await
+                .context("failed to list PipeWire audio nodes")?;
+            resolve_audio_target(&nodes, query).ok_or_else(|| {
+                let avail = if nodes.is_empty() {
+                    "  (no PipeWire audio nodes found)".to_string()
+                } else {
+                    nodes
+                        .iter()
+                        .map(|n| format!("  - {} [id={}]", format_audio_node_line(n), n.id))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                anyhow::anyhow!("PipeWire audio target '{query}' not found. Available:\n{avail}")
+            })?
+        } else {
+            interactive_audio_picker(&capture_node_name, &effective).await?
         };
         apply_audio_selection(&mut effective, &audio_selection);
 
@@ -332,10 +348,11 @@ mod linux_main {
                 return Ok(());
             }
         };
-        info!(
-            "Portal granted PipeWire node {} ({:?}x{:?})",
-            portal.node_id, portal.width, portal.height
-        );
+        let dims = match (portal.width, portal.height) {
+            (Some(w), Some(h)) => format!("{w}x{h}"),
+            _ => "auto".into(),
+        };
+        info!("Portal granted PipeWire node {} ({dims})", portal.node_id);
 
         if !disk_cfg_corrupt
             && let Some(path) = HostConfig::config_path()
@@ -376,7 +393,6 @@ mod linux_main {
         let (audio_cfg, mut audio_runtime) = match &audio_selection {
             AudioSelection::Disabled => (None, None),
             sel => {
-                let (link_shutdown_tx, link_shutdown_rx) = watch::channel(false);
                 let (a_tx, a_rx) = mpsc::channel::<EncodedAudioFrame>(32);
                 let pipe = AudioPipeline::from_pipewire(
                     &capture_node_name,
@@ -386,11 +402,6 @@ mod linux_main {
                     a_tx,
                     pipe_ev_tx.clone(),
                 )?;
-                let linker = spawn_audio_link_manager(
-                    capture_node_name.clone(),
-                    sel.clone(),
-                    link_shutdown_rx,
-                );
                 (
                     Some(AudioConfig {
                         codec: AudioCodec::Opus,
@@ -399,8 +410,6 @@ mod linux_main {
                         frame_ms: cfg.opus_frame_ms.as_u16(),
                     }),
                     Some(AudioRuntime {
-                        link_shutdown_tx,
-                        link_task: Some(linker),
                         audio_pipe: Some(pipe),
                         audio_rx: Some(a_rx),
                     }),
@@ -415,7 +424,7 @@ mod linux_main {
         println!("\n========================================================");
         println!("Session Ticket (paste into quicstreamer-rx):");
         println!("\n  {ticket_str}\n");
-        println!("Audio mode: {:?}", audio_selection);
+        println!("Audio source: {}", selection_label(&audio_selection));
         println!("Press Ctrl+C to stop streaming.");
         println!("========================================================\n");
 

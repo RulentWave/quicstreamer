@@ -1,11 +1,8 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use tokio::process::Command;
-use tokio::sync::watch;
-use tracing::{debug, warn};
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -13,44 +10,79 @@ pub fn default_capture_node_name() -> String {
     format!("quicstreamer-audio-capture-{}", std::process::id())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AudioPort {
-    pub id: u32,
-    pub name: String,
-    pub channel: String,
-    pub direction: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AudioNodeKind {
+    /// `Audio/Sink` — captured via its monitor ports (`stream.capture.sink = true`).
+    Sink,
+    /// `Stream/Output/Audio` — direct capture of a running application's output stream.
+    App,
+    /// `Audio/Source` / `Audio/Source/Virtual` — microphone or virtual audio source.
+    Source,
+}
+
+impl AudioNodeKind {
+    pub const fn capture_sink(self) -> bool {
+        matches!(self, Self::Sink)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sink => "Sink monitor",
+            Self::App => "App",
+            Self::Source => "Source",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AudioAppNode {
+pub struct AudioTargetNode {
     pub id: u32,
     pub serial: Option<u64>,
-    pub app_name: String,
-    pub node_name: String,
+    pub kind: AudioNodeKind,
+    pub name: String,
+    pub display_name: String,
     pub binary: Option<String>,
-    pub output_ports: Vec<AudioPort>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PwLink {
-    pub id: u32,
-    pub output_port: u32,
-    pub input_port: u32,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PwGraph {
-    pub playback_apps: Vec<AudioAppNode>,
-    pub capture_input_ports: Vec<AudioPort>,
-    pub links: Vec<PwLink>,
+impl AudioTargetNode {
+    /// Value to pass to PipeWire's `target-object` property.
+    ///
+    /// WirePlumber resolves numeric `target-object` values by `object.serial` and
+    /// string values by `node.name` / `object.path`. Using `object.serial` for
+    /// application streams avoids ambiguity when multiple streams share a name.
+    pub fn pipewire_target(&self) -> String {
+        match self.kind {
+            AudioNodeKind::App => self
+                .serial
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| self.name.clone()),
+            AudioNodeKind::Sink | AudioNodeKind::Source => self.name.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioSelection {
-    ExcludeApps(Vec<String>),
-    SingleApp(String),
-    SystemMonitor,
+    /// Capture the default system output sink monitor via WirePlumber.
+    DefaultSinkMonitor,
+    /// Capture a specific PipeWire node directly via `target-object`.
+    Target {
+        target_object: String,
+        capture_sink: bool,
+        label: String,
+    },
+    /// Video only — do not start an audio pipeline.
     Disabled,
+}
+
+impl AudioSelection {
+    pub fn from_node(node: &AudioTargetNode) -> Self {
+        Self::Target {
+            target_object: node.pipewire_target(),
+            capture_sink: node.kind.capture_sink(),
+            label: format!("[{}] {}", node.kind.label(), node.display_name),
+        }
+    }
 }
 
 fn parse_u32_field(v: Option<&Value>) -> Option<u32> {
@@ -58,225 +90,98 @@ fn parse_u32_field(v: Option<&Value>) -> Option<u32> {
         .and_then(|n| u32::try_from(n).ok())
 }
 
-pub fn parse_pw_dump(json: &str, capture_node_name: &str) -> Result<PwGraph> {
-    let items: Vec<Value> = serde_json::from_str(json).context("invalid pw-dump JSON")?;
+fn non_empty_prop<'a>(props: &'a Value, key: &str) -> Option<&'a str> {
+    props
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
 
-    let mut nodes: BTreeMap<u32, AudioAppNode> = BTreeMap::new();
-    let mut capture_node_ids: HashSet<u32> = HashSet::new();
-    let mut ports_by_node: BTreeMap<u32, Vec<AudioPort>> = BTreeMap::new();
-    let mut links = Vec::new();
+pub fn parse_pw_audio_nodes(json: &str, capture_node_name: &str) -> Result<Vec<AudioTargetNode>> {
+    let items: Vec<Value> = serde_json::from_str(json).context("invalid pw-dump JSON")?;
+    let mut nodes = Vec::new();
 
     for item in &items {
-        let obj_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if item.get("type").and_then(Value::as_str) != Some("PipeWire:Interface:Node") {
+            continue;
+        }
         let Some(id) = parse_u32_field(item.get("id")) else {
             continue;
         };
-        let props = item.pointer("/info/props");
-
-        match obj_type {
-            "PipeWire:Interface:Node" => {
-                let Some(props) = props else { continue };
-                let media_class = props
-                    .get("media.class")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let node_name = props
-                    .get("node.name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-
-                if node_name == capture_node_name {
-                    capture_node_ids.insert(id);
-                    continue;
-                }
-
-                if media_class == "Stream/Output/Audio" {
-                    let app_name = props
-                        .get("application.name")
-                        .and_then(Value::as_str)
-                        .or_else(|| props.get("node.description").and_then(Value::as_str))
-                        .or_else(|| props.get("media.name").and_then(Value::as_str))
-                        .unwrap_or(&node_name)
-                        .to_string();
-                    let binary = props
-                        .get("application.process.binary")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    let serial = props.get("object.serial").and_then(Value::as_u64);
-                    nodes.insert(
-                        id,
-                        AudioAppNode {
-                            id,
-                            serial,
-                            app_name,
-                            node_name,
-                            binary,
-                            output_ports: Vec::new(),
-                        },
-                    );
-                }
-            }
-            "PipeWire:Interface:Port" => {
-                let Some(props) = props else { continue };
-                let Some(node_id) = parse_u32_field(props.get("node.id")) else {
-                    continue;
-                };
-                let direction = props
-                    .get("port.direction")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let name = props
-                    .get("port.name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let channel = props
-                    .get("audio.channel")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_uppercase();
-                ports_by_node.entry(node_id).or_default().push(AudioPort {
-                    id,
-                    name,
-                    channel,
-                    direction,
-                });
-            }
-            "PipeWire:Interface:Link" => {
-                let Some(info) = item.get("info") else {
-                    continue;
-                };
-                let out_port = parse_u32_field(info.get("output-port-id"));
-                let in_port = parse_u32_field(info.get("input-port-id"));
-                if let (Some(output_port), Some(input_port)) = (out_port, in_port) {
-                    links.push(PwLink {
-                        id,
-                        output_port,
-                        input_port,
-                    });
-                }
-            }
-            _ => {}
+        let Some(props) = item.pointer("/info/props") else {
+            continue;
+        };
+        let kind = match non_empty_prop(props, "media.class") {
+            Some("Audio/Sink") => AudioNodeKind::Sink,
+            Some("Stream/Output/Audio") => AudioNodeKind::App,
+            Some("Audio/Source" | "Audio/Source/Virtual") => AudioNodeKind::Source,
+            _ => continue,
+        };
+        let name = non_empty_prop(props, "node.name").unwrap_or("").to_string();
+        if name == capture_node_name || name.starts_with("quicstreamer-") {
+            continue;
         }
+
+        let display_name = match kind {
+            AudioNodeKind::App => non_empty_prop(props, "application.name")
+                .or_else(|| non_empty_prop(props, "node.description"))
+                .or_else(|| non_empty_prop(props, "media.name"))
+                .unwrap_or(&name),
+            AudioNodeKind::Sink | AudioNodeKind::Source => {
+                non_empty_prop(props, "node.description")
+                    .or_else(|| non_empty_prop(props, "node.nick"))
+                    .unwrap_or(&name)
+            }
+        }
+        .to_string();
+
+        let binary = non_empty_prop(props, "application.process.binary").map(ToOwned::to_owned);
+        let serial = props.get("object.serial").and_then(Value::as_u64);
+
+        nodes.push(AudioTargetNode {
+            id,
+            serial,
+            kind,
+            name,
+            display_name,
+            binary,
+        });
     }
 
-    let mut graph = PwGraph {
-        links,
-        ..PwGraph::default()
-    };
-
-    for (node_id, mut node) in nodes {
-        if let Some(ports) = ports_by_node.remove(&node_id) {
-            node.output_ports = ports.into_iter().filter(|p| p.direction == "out").collect();
-        }
-        graph.playback_apps.push(node);
-    }
-
-    for cap_id in capture_node_ids {
-        if let Some(ports) = ports_by_node.remove(&cap_id) {
-            graph
-                .capture_input_ports
-                .extend(ports.into_iter().filter(|p| p.direction == "in"));
-        }
-    }
-
-    Ok(graph)
+    nodes.sort_by(|a, b| {
+        (a.kind, a.display_name.to_ascii_lowercase(), a.id).cmp(&(
+            b.kind,
+            b.display_name.to_ascii_lowercase(),
+            b.id,
+        ))
+    });
+    Ok(nodes)
 }
 
-pub fn is_excluded(app: &AudioAppNode, excluded: &[String]) -> bool {
-    let app_l = app.app_name.to_ascii_lowercase();
-    let node_l = app.node_name.to_ascii_lowercase();
-    let bin_l = app.binary.as_deref().unwrap_or("").to_ascii_lowercase();
-    excluded.iter().any(|pat| {
-        let p = pat.trim().to_ascii_lowercase();
-        !p.is_empty() && (app_l.contains(&p) || node_l.contains(&p) || bin_l.contains(&p))
+pub fn find_audio_node_index(nodes: &[AudioTargetNode], query: &str) -> Option<usize> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if let Some(idx) = nodes.iter().position(|n| {
+        n.id.to_string() == q || n.serial.is_some_and(|s| s.to_string() == q) || n.name == q
+    }) {
+        return Some(idx);
+    }
+    let ql = q.to_ascii_lowercase();
+    nodes.iter().position(|n| {
+        n.display_name.to_ascii_lowercase().contains(&ql)
+            || n.name.to_ascii_lowercase().contains(&ql)
+            || n.binary
+                .as_deref()
+                .is_some_and(|b| b.to_ascii_lowercase().contains(&ql))
     })
 }
 
-pub fn matches_single_app(app: &AudioAppNode, target: &str) -> bool {
-    is_excluded(app, &[target.to_string()])
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PortSide {
-    Left,
-    Right,
-    Center,
-    Unknown,
-}
-
-fn classify_port_side(port: &AudioPort) -> PortSide {
-    let ch = port.channel.to_ascii_uppercase();
-    match ch.as_str() {
-        "FL" | "SL" | "RL" | "AUX0" => PortSide::Left,
-        "FR" | "SR" | "RR" | "AUX1" => PortSide::Right,
-        "MONO" | "FC" => PortSide::Center,
-        _ => {
-            let name_up = port.name.to_ascii_uppercase();
-            if name_up.contains("_FL") || name_up.ends_with("_1") {
-                PortSide::Left
-            } else if name_up.contains("_FR") || name_up.ends_with("_2") {
-                PortSide::Right
-            } else {
-                PortSide::Unknown
-            }
-        }
-    }
-}
-
-fn find_capture_port(ports: &[AudioPort], want_left: bool) -> Option<&AudioPort> {
-    let want = if want_left {
-        PortSide::Left
-    } else {
-        PortSide::Right
-    };
-    ports.iter().find(|p| classify_port_side(p) == want)
-}
-
-pub fn desired_port_pairs(graph: &PwGraph, selection: &AudioSelection) -> Vec<(u32, u32)> {
-    if graph.capture_input_ports.is_empty() {
-        return Vec::new();
-    }
-    let cap_fl = find_capture_port(&graph.capture_input_ports, true);
-    let cap_fr = find_capture_port(&graph.capture_input_ports, false);
-
-    let mut pairs = Vec::new();
-    for app in &graph.playback_apps {
-        let include = match selection {
-            AudioSelection::ExcludeApps(excluded) => !is_excluded(app, excluded),
-            AudioSelection::SingleApp(target) => matches_single_app(app, target),
-            AudioSelection::SystemMonitor | AudioSelection::Disabled => false,
-        };
-        if !include {
-            continue;
-        }
-        for port in &app.output_ports {
-            match classify_port_side(port) {
-                PortSide::Left => {
-                    if let Some(dst) = cap_fl {
-                        pairs.push((port.id, dst.id));
-                    }
-                }
-                PortSide::Right => {
-                    if let Some(dst) = cap_fr {
-                        pairs.push((port.id, dst.id));
-                    }
-                }
-                PortSide::Center => {
-                    if let Some(dst) = cap_fl {
-                        pairs.push((port.id, dst.id));
-                    }
-                    if let Some(dst) = cap_fr {
-                        pairs.push((port.id, dst.id));
-                    }
-                }
-                PortSide::Unknown => {}
-            }
-        }
-    }
-    pairs
+pub fn resolve_audio_target(nodes: &[AudioTargetNode], query: &str) -> Option<AudioSelection> {
+    let idx = find_audio_node_index(nodes, query)?;
+    Some(AudioSelection::from_node(&nodes[idx]))
 }
 
 async fn run_command_with_timeout(program: &str, args: &[&str]) -> Result<std::process::Output> {
@@ -289,7 +194,7 @@ async fn run_command_with_timeout(program: &str, args: &[&str]) -> Result<std::p
     Ok(out)
 }
 
-pub async fn dump_pw_graph(capture_node_name: &str) -> Result<PwGraph> {
+pub async fn list_audio_nodes(capture_node_name: &str) -> Result<Vec<AudioTargetNode>> {
     let out = run_command_with_timeout("pw-dump", &[]).await?;
     if !out.status.success() {
         return Err(anyhow!(
@@ -299,238 +204,180 @@ pub async fn dump_pw_graph(capture_node_name: &str) -> Result<PwGraph> {
         ));
     }
     let text = String::from_utf8(out.stdout).context("pw-dump output was not UTF-8")?;
-    parse_pw_dump(&text, capture_node_name)
-}
-
-pub async fn list_playback_apps(capture_node_name: &str) -> Result<Vec<AudioAppNode>> {
-    Ok(dump_pw_graph(capture_node_name).await?.playback_apps)
-}
-
-async fn run_pw_link(args: &[&str], warn_on_error: bool) {
-    match run_command_with_timeout("pw-link", args).await {
-        Ok(out) if !out.status.success() => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if warn_on_error {
-                warn!(
-                    "pw-link {:?} returned {}: {}",
-                    args,
-                    out.status,
-                    stderr.trim()
-                );
-            } else {
-                debug!(
-                    "pw-link {:?} returned {}: {}",
-                    args,
-                    out.status,
-                    stderr.trim()
-                );
-            }
-        }
-        Ok(_) => {}
-        Err(err) => warn!("failed to run pw-link: {err:#}"),
-    }
-}
-
-pub async fn reconcile_links_once(
-    capture_node_name: &str,
-    selection: &AudioSelection,
-) -> Result<()> {
-    let graph = dump_pw_graph(capture_node_name).await?;
-    if graph.capture_input_ports.is_empty() {
-        return Ok(());
-    }
-    let cap_ids: HashSet<u32> = graph.capture_input_ports.iter().map(|p| p.id).collect();
-    let desired: HashSet<(u32, u32)> = desired_port_pairs(&graph, selection).into_iter().collect();
-    let existing: HashMap<(u32, u32), u32> = graph
-        .links
-        .iter()
-        .filter(|l| cap_ids.contains(&l.input_port))
-        .map(|l| ((l.output_port, l.input_port), l.id))
-        .collect();
-
-    for (src, dst) in &desired {
-        if !existing.contains_key(&(*src, *dst)) {
-            let s = src.to_string();
-            let d = dst.to_string();
-            debug!("Linking PipeWire audio {s} -> {d}");
-            run_pw_link(&[&s, &d], true).await;
-        }
-    }
-    for ((src, dst), link_id) in &existing {
-        if !desired.contains(&(*src, *dst)) {
-            let id_str = link_id.to_string();
-            debug!("Unlinking PipeWire audio link {id_str} ({src} -> {dst})");
-            run_pw_link(&["-d", &id_str], true).await;
-        }
-    }
-    Ok(())
-}
-
-/// Spawns a background task that keeps PipeWire links synced for selective audio capture.
-pub fn spawn_audio_link_manager(
-    capture_node_name: String,
-    selection: AudioSelection,
-    mut shutdown: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if !matches!(
-            selection,
-            AudioSelection::ExcludeApps(_) | AudioSelection::SingleApp(_)
-        ) {
-            return;
-        }
-        if *shutdown.borrow() {
-            return;
-        }
-        let mut ticker = tokio::time::interval(Duration::from_millis(1500));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    if let Err(err) = reconcile_links_once(&capture_node_name, &selection).await {
-                        debug!("PipeWire link sync error: {err:#}");
-                    }
-                }
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                }
-            }
-        }
-    })
+    parse_pw_audio_nodes(&text, capture_node_name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const CAP_A: &str = "quicstreamer-audio-capture-111";
+    #[test]
+    fn parses_sinks_apps_sources_filters_self_sorts_and_skips_overflow_ids() {
+        let sample = serde_json::json!([
+            {
+                "id": 4294967297u64,
+                "type": "PipeWire:Interface:Node",
+                "info": { "props": { "media.class": "Audio/Sink", "node.name": "overflow" } }
+            },
+            {
+                "id": 77,
+                "type": "PipeWire:Interface:Node",
+                "info": { "props": {
+                    "media.class": "Audio/Source/Virtual",
+                    "node.name": "easyeffects_source",
+                    "node.description": "Easy Effects Source",
+                    "object.serial": 177
+                }}
+            },
+            {
+                "id": 54,
+                "type": "PipeWire:Interface:Node",
+                "info": { "props": {
+                    "media.class": "Audio/Sink",
+                    "node.name": "alsa_output.headset",
+                    "node.description": "BlackShark V3 Pro",
+                    "object.serial": 154
+                }}
+            },
+            {
+                "id": 76,
+                "type": "PipeWire:Interface:Node",
+                "info": { "props": {
+                    "media.class": "Audio/Sink",
+                    "node.name": "easyeffects_sink",
+                    "node.description": "Easy Effects Sink",
+                    "object.serial": 176
+                }}
+            },
+            {
+                "id": 213,
+                "type": "PipeWire:Interface:Node",
+                "info": { "props": {
+                    "media.class": "Stream/Output/Audio",
+                    "node.name": "PengVIn",
+                    "application.name": "PengVIn",
+                    "application.process.binary": "pengvin-bin",
+                    "object.serial": 913
+                }}
+            },
+            {
+                "id": 126,
+                "type": "PipeWire:Interface:Node",
+                "info": { "props": {
+                    "media.class": "Stream/Output/Audio",
+                    "node.name": "ringrtc",
+                    "application.name": "ringrtc",
+                    "application.process.binary": "signal-desktop",
+                    "object.serial": 826
+                }}
+            },
+            {
+                "id": 999,
+                "type": "PipeWire:Interface:Node",
+                "info": { "props": {
+                    "media.class": "Stream/Input/Audio",
+                    "node.name": "qs-cap-self"
+                }}
+            },
+            {
+                "id": 1000,
+                "type": "PipeWire:Interface:Node",
+                "info": { "props": {
+                    "media.class": "Audio/Sink",
+                    "node.name": "quicstreamer-temp-sink"
+                }}
+            },
+            {
+                "id": 1001,
+                "type": "PipeWire:Interface:Port",
+                "info": { "props": { "node.id": 54 } }
+            }
+        ])
+        .to_string();
 
-    const SAMPLE_DUMP: &str = r#"[
-      {
-        "id": 40,
-        "type": "PipeWire:Interface:Node",
-        "info": { "props": { "media.class": "Stream/Output/Audio", "application.name": "Discord", "node.name": "WEBRTC VoiceEngine", "application.process.binary": "Discord" } }
-      },
-      {
-        "id": 41,
-        "type": "PipeWire:Interface:Port",
-        "info": { "props": { "node.id": 40, "port.direction": "out", "port.name": "output_FL", "audio.channel": "FL" } }
-      },
-      {
-        "id": 42,
-        "type": "PipeWire:Interface:Port",
-        "info": { "props": { "node.id": 40, "port.direction": "out", "port.name": "output_FR", "audio.channel": "FR" } }
-      },
-      {
-        "id": 50,
-        "type": "PipeWire:Interface:Node",
-        "info": { "props": { "media.class": "Stream/Output/Audio", "application.name": "Elden Ring", "node.name": "eldenring", "application.process.binary": "wine64-preloader" } }
-      },
-      {
-        "id": 51,
-        "type": "PipeWire:Interface:Port",
-        "info": { "props": { "node.id": 50, "port.direction": "out", "port.name": "output_FL", "audio.channel": "FL" } }
-      },
-      {
-        "id": 52,
-        "type": "PipeWire:Interface:Port",
-        "info": { "props": { "node.id": 50, "port.direction": "out", "port.name": "output_FR", "audio.channel": "FR" } }
-      },
-      {
-        "id": 60,
-        "type": "PipeWire:Interface:Node",
-        "info": { "props": { "media.class": "Stream/Output/Audio", "application.name": "VoiceApp", "node.name": "voice_app" } }
-      },
-      {
-        "id": 61,
-        "type": "PipeWire:Interface:Port",
-        "info": { "props": { "node.id": 60, "port.direction": "out", "port.name": "output_1", "audio.channel": "MONO" } }
-      },
-      {
-        "id": 70,
-        "type": "PipeWire:Interface:Node",
-        "info": { "props": { "media.class": "Stream/Output/Audio", "application.name": "RawApp", "node.name": "raw_app" } }
-      },
-      {
-        "id": 71,
-        "type": "PipeWire:Interface:Port",
-        "info": { "props": { "node.id": 70, "port.direction": "out", "port.name": "output_1", "audio.channel": "" } }
-      },
-      {
-        "id": 72,
-        "type": "PipeWire:Interface:Port",
-        "info": { "props": { "node.id": 70, "port.direction": "out", "port.name": "output_2", "audio.channel": "" } }
-      },
-      {
-        "id": 5000000000,
-        "type": "PipeWire:Interface:Node",
-        "info": { "props": { "media.class": "Stream/Output/Audio", "application.name": "BadId" } }
-      },
-      {
-        "id": 90,
-        "type": "PipeWire:Interface:Node",
-        "info": { "props": { "media.class": "Stream/Input/Audio", "node.name": "quicstreamer-audio-capture-111" } }
-      },
-      {
-        "id": 91,
-        "type": "PipeWire:Interface:Port",
-        "info": { "props": { "node.id": 90, "port.direction": "in", "port.name": "input_FL", "audio.channel": "FL" } }
-      },
-      {
-        "id": 92,
-        "type": "PipeWire:Interface:Port",
-        "info": { "props": { "node.id": 90, "port.direction": "in", "port.name": "input_FR", "audio.channel": "FR" } }
-      },
-      {
-        "id": 95,
-        "type": "PipeWire:Interface:Node",
-        "info": { "props": { "media.class": "Stream/Input/Audio", "node.name": "quicstreamer-audio-capture-222" } }
-      },
-      {
-        "id": 96,
-        "type": "PipeWire:Interface:Port",
-        "info": { "props": { "node.id": 95, "port.direction": "in", "port.name": "input_FL", "audio.channel": "FL" } }
-      },
-      {
-        "id": 100,
-        "type": "PipeWire:Interface:Link",
-        "info": { "output-port-id": 51, "input-port-id": 91 }
-      }
-    ]"#;
+        let nodes = parse_pw_audio_nodes(&sample, "qs-cap-self").unwrap();
+        assert_eq!(nodes.len(), 5);
+        // Sorted by kind (Sink -> App -> Source), then display_name case-insensitively.
+        assert_eq!(nodes[0].id, 54);
+        assert_eq!(nodes[0].kind, AudioNodeKind::Sink);
+        assert_eq!(nodes[1].id, 76);
+        assert_eq!(nodes[1].kind, AudioNodeKind::Sink);
+        assert_eq!(nodes[2].id, 213);
+        assert_eq!(nodes[2].kind, AudioNodeKind::App);
+        assert_eq!(nodes[3].id, 126);
+        assert_eq!(nodes[3].kind, AudioNodeKind::App);
+        assert_eq!(nodes[4].id, 77);
+        assert_eq!(nodes[4].kind, AudioNodeKind::Source);
+
+        // App targets resolve to object.serial; Sink/Source targets resolve to node.name.
+        assert_eq!(nodes[0].pipewire_target(), "alsa_output.headset");
+        assert_eq!(nodes[2].pipewire_target(), "913");
+        assert_eq!(nodes[4].pipewire_target(), "easyeffects_source");
+    }
 
     #[test]
-    fn parses_pw_dump_isolates_pid_handles_mono_numeric_and_skips_overflow_ids() {
-        let graph = parse_pw_dump(SAMPLE_DUMP, CAP_A).unwrap();
-        // Out-of-range u64 ID 5000000000 is skipped cleanly.
-        assert_eq!(graph.playback_apps.len(), 4);
-        // Only capture node matching CAP_A is selected (not -222).
-        assert_eq!(graph.capture_input_ports.len(), 2);
-        assert!(
-            graph
-                .capture_input_ports
-                .iter()
-                .all(|p| p.id == 91 || p.id == 92)
-        );
+    fn resolves_audio_target_by_exact_id_serial_name_and_substring() {
+        let nodes = vec![
+            AudioTargetNode {
+                id: 54,
+                serial: Some(154),
+                kind: AudioNodeKind::Sink,
+                name: "alsa_output.headset".into(),
+                display_name: "BlackShark V3 Pro".into(),
+                binary: None,
+            },
+            AudioTargetNode {
+                id: 213,
+                serial: Some(913),
+                kind: AudioNodeKind::App,
+                name: "PengVIn".into(),
+                display_name: "PengVIn".into(),
+                binary: Some("pengvin-game".into()),
+            },
+            AudioTargetNode {
+                id: 77,
+                serial: Some(177),
+                kind: AudioNodeKind::Source,
+                name: "easyeffects_source".into(),
+                display_name: "Easy Effects Source".into(),
+                binary: None,
+            },
+        ];
 
-        // Empty/whitespace patterns must not exclude everything.
-        let excl = AudioSelection::ExcludeApps(vec!["discord".into(), "   ".into(), "".into()]);
-        let pairs = desired_port_pairs(&graph, &excl);
-        assert!(pairs.contains(&(51, 91)));
-        assert!(pairs.contains(&(52, 92)));
-        assert!(!pairs.contains(&(41, 91)));
-        // MONO routes to both L and R.
-        assert!(pairs.contains(&(61, 91)));
-        assert!(pairs.contains(&(61, 92)));
-        // output_1 / output_2 fallback routes cleanly.
-        assert!(pairs.contains(&(71, 91)));
-        assert!(pairs.contains(&(72, 92)));
+        assert_eq!(resolve_audio_target(&nodes, "   "), None);
+        assert_eq!(resolve_audio_target(&nodes, "missing"), None);
 
-        let single = AudioSelection::SingleApp("elden".into());
         assert_eq!(
-            desired_port_pairs(&graph, &single),
-            vec![(51, 91), (52, 92)]
+            resolve_audio_target(&nodes, "easyeffects_source"),
+            Some(AudioSelection::Target {
+                target_object: "easyeffects_source".into(),
+                capture_sink: false,
+                label: "[Source] Easy Effects Source".into(),
+            })
+        );
+        assert_eq!(
+            resolve_audio_target(&nodes, "54"),
+            Some(AudioSelection::Target {
+                target_object: "alsa_output.headset".into(),
+                capture_sink: true,
+                label: "[Sink monitor] BlackShark V3 Pro".into(),
+            })
+        );
+        assert_eq!(
+            resolve_audio_target(&nodes, "913"),
+            Some(AudioSelection::Target {
+                target_object: "913".into(),
+                capture_sink: false,
+                label: "[App] PengVIn".into(),
+            })
+        );
+        assert_eq!(
+            resolve_audio_target(&nodes, "pengvin-game"),
+            Some(AudioSelection::Target {
+                target_object: "913".into(),
+                capture_sink: false,
+                label: "[App] PengVIn".into(),
+            })
         );
     }
 }

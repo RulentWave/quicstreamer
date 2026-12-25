@@ -206,8 +206,36 @@ impl VideoFrameForwarder {
 
 fn start_pipeline(pipeline: &gst::Pipeline, label: &str) -> Result<()> {
     if let Err(err) = pipeline.set_state(gst::State::Playing) {
+        let mut details = Vec::new();
+        if let Some(bus) = pipeline.bus() {
+            while let Some(msg) =
+                bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Warning])
+            {
+                let src = msg
+                    .src()
+                    .map(|s| s.name().to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                match msg.view() {
+                    gst::MessageView::Error(e) => {
+                        let dbg = e.debug().unwrap_or_default();
+                        details.push(format!("error from {src}: {} ({dbg})", e.error()));
+                    }
+                    gst::MessageView::Warning(w) => {
+                        let dbg = w.debug().unwrap_or_default();
+                        details.push(format!("warning from {src}: {} ({dbg})", w.error()));
+                    }
+                    _ => {}
+                }
+            }
+        }
         let _ = pipeline.set_state(gst::State::Null);
-        return Err(anyhow!("failed to start {label} pipeline: {err}"));
+        if details.is_empty() {
+            return Err(anyhow!("failed to start {label} pipeline: {err}"));
+        }
+        return Err(anyhow!(
+            "failed to start {label} pipeline: {err}; {}",
+            details.join(" | ")
+        ));
     }
     Ok(())
 }
@@ -619,6 +647,42 @@ pub struct AudioPipeline {
     stopped: bool,
 }
 
+pub fn make_pipewire_audio_src(
+    capture_node_name: &str,
+    selection: &AudioSelection,
+) -> Result<gst::Element> {
+    gst::init().context("failed to initialize GStreamer")?;
+    let mut props = gst::Structure::builder("props")
+        .field("node.name", capture_node_name)
+        .field("media.name", "QuicStreamer Audio Capture");
+    let mut builder = gst::ElementFactory::make("pipewiresrc")
+        .property("do-timestamp", true)
+        .property("autoconnect", true);
+    match selection {
+        AudioSelection::DefaultSinkMonitor => {
+            props = props.field("stream.capture.sink", true);
+        }
+        AudioSelection::Target {
+            target_object,
+            capture_sink,
+            ..
+        } => {
+            props = props.field("node.dont-fallback", true);
+            if *capture_sink {
+                props = props.field("stream.capture.sink", true);
+            }
+            builder = builder.property("target-object", target_object.as_str());
+        }
+        AudioSelection::Disabled => {
+            return Err(anyhow!("cannot create audio pipeline when disabled"));
+        }
+    }
+    builder
+        .property("stream-properties", props.build())
+        .build()
+        .context("failed to create audio pipewiresrc")
+}
+
 impl AudioPipeline {
     pub fn from_pipewire(
         capture_node_name: &str,
@@ -628,26 +692,7 @@ impl AudioPipeline {
         tx: mpsc::Sender<EncodedAudioFrame>,
         event_tx: mpsc::Sender<PipelineEvent>,
     ) -> Result<Self> {
-        gst::init().context("failed to initialize GStreamer")?;
-        let mut props = gst::Structure::builder("props")
-            .field("node.name", capture_node_name)
-            .field("media.name", "QuicStreamer Audio Capture");
-        match selection {
-            AudioSelection::SystemMonitor => {
-                props = props.field("stream.capture.sink", true);
-            }
-            AudioSelection::ExcludeApps(_) | AudioSelection::SingleApp(_) => {
-                props = props.field("node.autoconnect", false);
-            }
-            AudioSelection::Disabled => {
-                return Err(anyhow!("cannot create audio pipeline when disabled"));
-            }
-        }
-        let src = gst::ElementFactory::make("pipewiresrc")
-            .property("do-timestamp", true)
-            .property("stream-properties", props.build())
-            .build()
-            .context("failed to create audio pipewiresrc")?;
+        let src = make_pipewire_audio_src(capture_node_name, selection)?;
         Self::build_with_source(src, bitrate_bps, frame_ms, tx, event_tx)
     }
 
@@ -828,6 +873,55 @@ mod tests {
         let fd: OwnedFd = a.into();
         src.set_property("fd", fd.into_raw_fd());
         drop(src);
+    }
+
+    #[test]
+    fn pipewiresrc_audio_target_sets_expected_properties() {
+        let def =
+            make_pipewire_audio_src("qs-test-def", &AudioSelection::DefaultSinkMonitor).unwrap();
+        assert!(def.property::<bool>("autoconnect"));
+        assert!(def.property::<Option<String>>("target-object").is_none());
+        let def_props = def.property::<gst::Structure>("stream-properties");
+        assert!(def_props.get::<bool>("stream.capture.sink").unwrap());
+        assert!(def_props.get::<bool>("node.dont-fallback").is_err());
+
+        let sink = make_pipewire_audio_src(
+            "qs-test-sink",
+            &AudioSelection::Target {
+                target_object: "easyeffects_sink".into(),
+                capture_sink: true,
+                label: "[Sink monitor] Easy Effects Sink".into(),
+            },
+        )
+        .unwrap();
+        assert!(sink.property::<bool>("autoconnect"));
+        assert_eq!(
+            sink.property::<Option<String>>("target-object").as_deref(),
+            Some("easyeffects_sink")
+        );
+        let sink_props = sink.property::<gst::Structure>("stream-properties");
+        assert!(sink_props.get::<bool>("stream.capture.sink").unwrap());
+        assert!(sink_props.get::<bool>("node.dont-fallback").unwrap());
+
+        let app = make_pipewire_audio_src(
+            "qs-test-app",
+            &AudioSelection::Target {
+                target_object: "913".into(),
+                capture_sink: false,
+                label: "[App] PengVIn".into(),
+            },
+        )
+        .unwrap();
+        assert!(app.property::<bool>("autoconnect"));
+        assert_eq!(
+            app.property::<Option<String>>("target-object").as_deref(),
+            Some("913")
+        );
+        let app_props = app.property::<gst::Structure>("stream-properties");
+        assert!(app_props.get::<bool>("stream.capture.sink").is_err());
+        assert!(app_props.get::<bool>("node.dont-fallback").unwrap());
+
+        assert!(make_pipewire_audio_src("qs-test-off", &AudioSelection::Disabled).is_err());
     }
 
     #[test]
