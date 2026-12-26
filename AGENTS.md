@@ -61,7 +61,7 @@ Before marking any task complete or opening a PR, run and pass all checks with z
 8. `just qa-e2e` (Playwright Chromium WebCodecs E2E: H.264, VP9, AV1, soft mute, incompatible-viewer rejection, Stop → Reconfigure → Restart on same ticket)
 9. **If `cargo-mutants` is installed** and decision, parsing, or state-machine logic changed: run `cargo mutants` on modified core files and kill all non-equivalent surviving mutants.
 10. **If `kani` harnesses exist:** run `cargo kani -p qs-proto --lib` to verify framing bounds and wraparound invariants.
-11. **Pinned toolchain & dependency check:** Keep `rust-toolchain.toml`, `Cargo.toml` (`rust-version`), and `.github/workflows/ci.yml` aligned, and run `cargo deny --locked check advisories bans licenses sources` against `deny.toml` on dependency changes.
+11. **Pinned toolchain & dependency check:** Keep `rust-toolchain.toml`, `Cargo.toml` (`rust-version`), `.github/workflows/ci.yml`, and `.github/workflows/release.yml` aligned, and run `cargo deny --locked check advisories bans licenses sources` against `deny.toml` on dependency changes.
 
 Fix underlying type design, logic, or test gaps when a check fails—never add `#[allow(...)]` or weaken assertions without an explicit inline justification comment.
 

@@ -13,6 +13,7 @@ qa-fast:
     cargo test -p qs-sender -- --skip hardware_ --skip opusenc_
     node --test crates/qs-receiver/tests/ui.test.mjs
     tree="$(cargo tree -p qs-receiver)" && ! printf '%s\n' "$tree" | grep -qiE 'ratatui|crossterm|gstreamer|zbus|pipewire'
+    tc="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"; test -n "$tc"; grep -Fqx "rust-version = \"$tc\"" Cargo.toml; for wf in .github/workflows/ci.yml .github/workflows/release.yml; do refs="$(sed -nE 's/^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*(dtolnay\/rust-toolchain@[^[:space:]#]+).*/\2/p' "$wf")"; test -n "$refs"; while IFS= read -r ref; do test "$ref" = "dtolnay/rust-toolchain@$tc" || { echo "Mismatch in $wf: $ref (expected dtolnay/rust-toolchain@$tc)" >&2; exit 1; }; done <<< "$refs"; done
 
 # Reliable uni-stream framing bounds, Standby <-> Live loopback, slow-viewer isolation
 qa-net:
