@@ -101,6 +101,7 @@ pub struct HostConfig {
     pub max_bitrate_kbps: u32,
     pub audio_mode: AudioMode,
     pub audio_target: Option<String>,
+    pub audio_targets: Vec<String>,
     pub audio_bitrate_bps: u32,
     pub opus_frame_ms: u16,
     pub restore_token: Option<String>,
@@ -118,6 +119,7 @@ impl Default for HostConfig {
             max_bitrate_kbps: 14_000,
             audio_mode: AudioMode::Prompt,
             audio_target: None,
+            audio_targets: Vec::new(),
             audio_bitrate_bps: 128_000,
             opus_frame_ms: 20,
             restore_token: None,
@@ -134,6 +136,7 @@ pub struct ValidatedHostConfig {
     pub abr: AbrConfig,
     pub audio_mode: AudioMode,
     pub audio_target: Option<String>,
+    pub audio_targets: Vec<String>,
     pub audio_bitrate_bps: u32,
     pub opus_frame_ms: OpusFrameMs,
     pub restore_token: Option<String>,
@@ -182,7 +185,19 @@ impl HostConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        if self.audio_mode == AudioMode::Target && audio_target.is_none() {
+        let mut audio_targets = Vec::new();
+        for raw in &self.audio_targets {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !audio_targets.iter().any(|s: &String| s == trimmed) {
+                audio_targets.push(trimmed.to_string());
+            }
+        }
+        if let Some(ref single) = audio_target
+            && !audio_targets.iter().any(|s| s == single)
+        {
+            audio_targets.insert(0, single.clone());
+        }
+        if self.audio_mode == AudioMode::Target && audio_targets.is_empty() {
             return Err(ConfigValidationError::MissingAudioTarget);
         }
 
@@ -201,6 +216,7 @@ impl HostConfig {
             abr,
             audio_mode: self.audio_mode,
             audio_target,
+            audio_targets,
             audio_bitrate_bps: self.audio_bitrate_bps,
             opus_frame_ms,
             restore_token: self.restore_token.clone(),
@@ -302,6 +318,7 @@ mod tests {
             max_bitrate_kbps: 18000,
             audio_mode: AudioMode::Target,
             audio_target: Some("easyeffects_sink".into()),
+            audio_targets: vec!["easyeffects_sink".into()],
             audio_bitrate_bps: 160_000,
             opus_frame_ms: 20,
             restore_token: Some("tok123".into()),

@@ -13,7 +13,7 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 mod linux_main {
-    use std::io::{self, Write};
+    use std::io::{self, IsTerminal, Read, Write};
     use std::process::Stdio;
     use std::sync::Arc;
     use std::time::Duration;
@@ -23,7 +23,7 @@ mod linux_main {
     use qs_proto::{AudioCodec, AudioConfig, MediaKind, VideoCodec, VideoConfig};
     use qs_sender::audio_pw::{
         AudioNodeKind, AudioSelection, AudioTargetNode, default_capture_node_name,
-        find_audio_node_index, list_audio_nodes, resolve_audio_target,
+        find_audio_node_index, list_audio_nodes, resolve_audio_targets,
     };
     use qs_sender::config::{AudioMode, HostConfig};
     use qs_sender::pipeline::{
@@ -66,9 +66,9 @@ mod linux_main {
         min_bitrate: Option<u32>,
         #[arg(long)]
         max_bitrate: Option<u32>,
-        /// PipeWire sink monitor, running app, or source (id, serial, name, or substring).
+        /// PipeWire sink monitor, running app, or source (id, serial, name, or substring). Repeat to mix multiple streams.
         #[arg(long, conflicts_with_all = ["audio_default_sink", "no_audio"])]
-        audio_target: Option<String>,
+        audio_target: Vec<String>,
         /// Capture the default system output sink monitor without prompting.
         #[arg(long, conflicts_with_all = ["audio_target", "no_audio"])]
         audio_default_sink: bool,
@@ -86,14 +86,21 @@ mod linux_main {
             AudioSelection::DefaultSinkMonitor => {
                 cfg.audio_mode = AudioMode::SystemMonitor;
                 cfg.audio_target = None;
+                cfg.audio_targets.clear();
             }
-            AudioSelection::Target { target_object, .. } => {
+            AudioSelection::Targets(targets) if !targets.is_empty() => {
                 cfg.audio_mode = AudioMode::Target;
-                cfg.audio_target = Some(target_object.clone());
+                cfg.audio_target = if targets.len() == 1 {
+                    Some(targets[0].target_object.clone())
+                } else {
+                    None
+                };
+                cfg.audio_targets = targets.iter().map(|t| t.target_object.clone()).collect();
             }
-            AudioSelection::Disabled => {
+            AudioSelection::Targets(_) | AudioSelection::Disabled => {
                 cfg.audio_mode = AudioMode::Disabled;
                 cfg.audio_target = None;
+                cfg.audio_targets.clear();
             }
         }
     }
@@ -136,8 +143,260 @@ mod linux_main {
     fn selection_label(sel: &AudioSelection) -> String {
         match sel {
             AudioSelection::DefaultSinkMonitor => "Default system output sink (monitor)".into(),
-            AudioSelection::Target { label, .. } => label.clone(),
+            AudioSelection::Targets(targets) => targets
+                .iter()
+                .map(|t| t.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" + "),
             AudioSelection::Disabled => "Disabled (video only)".into(),
+        }
+    }
+
+    fn parse_audio_picker_choice(
+        choice: &str,
+        nodes: &[AudioTargetNode],
+        default_opts: &[usize],
+    ) -> AudioSelection {
+        let indices: Vec<usize> = if choice.trim().is_empty() {
+            default_opts.to_vec()
+        } else {
+            let mut parsed = Vec::new();
+            let mut valid = true;
+            for tok in choice.split([',', ' ', '\t']).filter(|s| !s.is_empty()) {
+                match tok.parse::<usize>() {
+                    Ok(n) if n <= nodes.len() + 1 => {
+                        if !parsed.contains(&n) {
+                            parsed.push(n);
+                        }
+                    }
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid || parsed.is_empty() {
+                let def_str = default_opts
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                println!("Unrecognized choice; using default option(s) [{def_str}].");
+                default_opts.to_vec()
+            } else {
+                parsed
+            }
+        };
+
+        if indices.len() == 1 && indices[0] == 0 {
+            return AudioSelection::Disabled;
+        }
+        if indices.len() == 1 && indices[0] == 1 {
+            return AudioSelection::DefaultSinkMonitor;
+        }
+        let chosen: Vec<&AudioTargetNode> = indices
+            .into_iter()
+            .filter_map(|n| (n >= 2).then(|| &nodes[n - 2]))
+            .collect();
+        AudioSelection::from_nodes(&chosen)
+    }
+
+    struct TermRawGuard {
+        saved_state: String,
+    }
+
+    impl TermRawGuard {
+        fn enter() -> Option<Self> {
+            let out = std::process::Command::new("stty")
+                .arg("-g")
+                .stdin(Stdio::inherit())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let saved_state = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            let status = std::process::Command::new("stty")
+                .args(["raw", "-echo"])
+                .stdin(Stdio::inherit())
+                .status()
+                .ok()?;
+            if !status.success() {
+                return None;
+            }
+            Some(Self { saved_state })
+        }
+    }
+
+    impl Drop for TermRawGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("stty")
+                .arg(&self.saved_state)
+                .stdin(Stdio::inherit())
+                .status();
+            let mut out = io::stdout();
+            let _ = write!(out, "\x1b[?25h");
+            let _ = out.flush();
+        }
+    }
+
+    enum PickerKey {
+        Up,
+        Down,
+        Toggle,
+        ToggleAll,
+        Confirm,
+        Cancel,
+        Other,
+    }
+
+    fn read_picker_key(stdin: &mut io::StdinLock<'_>) -> io::Result<PickerKey> {
+        let mut b = [0u8; 1];
+        if stdin.read(&mut b)? == 0 {
+            return Ok(PickerKey::Confirm);
+        }
+        match b[0] {
+            0x03 => Ok(PickerKey::Cancel), // Ctrl+C
+            b'\r' | b'\n' => Ok(PickerKey::Confirm),
+            b' ' => Ok(PickerKey::Toggle),
+            b'k' | b'K' => Ok(PickerKey::Up),
+            b'j' | b'J' => Ok(PickerKey::Down),
+            b'a' | b'A' => Ok(PickerKey::ToggleAll),
+            b'q' | b'Q' => Ok(PickerKey::Cancel),
+            0x1b => {
+                let mut seq = [0u8; 2];
+                if stdin.read(&mut seq[0..1])? == 0 {
+                    return Ok(PickerKey::Other);
+                }
+                if seq[0] == b'[' || seq[0] == b'O' {
+                    if stdin.read(&mut seq[1..2])? == 0 {
+                        return Ok(PickerKey::Other);
+                    }
+                    match seq[1] {
+                        b'A' => Ok(PickerKey::Up),
+                        b'B' => Ok(PickerKey::Down),
+                        _ => Ok(PickerKey::Other),
+                    }
+                } else {
+                    Ok(PickerKey::Other)
+                }
+            }
+            _ => Ok(PickerKey::Other),
+        }
+    }
+
+    fn run_tui_audio_picker(
+        nodes: &[AudioTargetNode],
+        default_opts: &[usize],
+    ) -> Result<Option<AudioSelection>> {
+        let _guard = match TermRawGuard::enter() {
+            Some(g) => g,
+            None => return Ok(None),
+        };
+
+        let total = nodes.len() + 2;
+        let mut selected = vec![false; total];
+        for &idx in default_opts {
+            if idx < total {
+                selected[idx] = true;
+            }
+        }
+        if !selected.iter().any(|&v| v) {
+            selected[1] = true;
+        }
+        let mut cursor = selected.iter().position(|&v| v).unwrap_or(0);
+
+        let mut stdout = io::stdout();
+        let mut stdin = io::stdin().lock();
+        let _ = write!(stdout, "\x1b[?25l");
+        let _ = stdout.flush();
+
+        let render = |out: &mut io::Stdout, cursor: usize, selected: &[bool], first: bool| {
+            let lines = total + 2; // header + items + help line
+            if !first {
+                let _ = write!(out, "\x1b[{lines}A");
+            }
+            let _ = write!(out, "\r\x1b[2K=== Audio Source Selection ===\r\n");
+            for i in 0..total {
+                let arrow = if i == cursor { ">" } else { " " };
+                let mark = if selected[i] { "x" } else { " " };
+                let label = match i {
+                    0 => "No audio (video only)".to_string(),
+                    1 => "Default system output sink (monitor)".to_string(),
+                    n => format_audio_node_line(&nodes[n - 2]),
+                };
+                if i == cursor {
+                    let _ = write!(out, "\r\x1b[2K\x1b[1m{arrow} [{mark}] {label}\x1b[0m\r\n");
+                } else {
+                    let _ = write!(out, "\r\x1b[2K{arrow} [{mark}] {label}\r\n");
+                }
+            }
+            let _ = write!(
+                out,
+                "\r\x1b[2K↑/↓ move · Space toggle · a all nodes · Enter confirm · q cancel\r\n"
+            );
+            let _ = out.flush();
+        };
+
+        render(&mut stdout, cursor, &selected, true);
+
+        loop {
+            match read_picker_key(&mut stdin)? {
+                PickerKey::Up => {
+                    cursor = if cursor == 0 { total - 1 } else { cursor - 1 };
+                }
+                PickerKey::Down => {
+                    cursor = (cursor + 1) % total;
+                }
+                PickerKey::Toggle => match cursor {
+                    0 => {
+                        selected.fill(false);
+                        selected[0] = true;
+                    }
+                    1 => {
+                        selected.fill(false);
+                        selected[1] = true;
+                    }
+                    n => {
+                        selected[0] = false;
+                        selected[1] = false;
+                        selected[n] = !selected[n];
+                    }
+                },
+                PickerKey::ToggleAll => {
+                    if !nodes.is_empty() {
+                        let all_on = selected[2..].iter().all(|&v| v);
+                        selected[0] = false;
+                        selected[1] = false;
+                        for v in &mut selected[2..] {
+                            *v = !all_on;
+                        }
+                        if all_on {
+                            selected[0] = true;
+                        }
+                    }
+                }
+                PickerKey::Confirm => {
+                    let chosen: Vec<&AudioTargetNode> = selected
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &on)| (on && i >= 2).then(|| &nodes[i - 2]))
+                        .collect();
+                    let sel = if !chosen.is_empty() {
+                        AudioSelection::from_nodes(&chosen)
+                    } else if selected[1] {
+                        AudioSelection::DefaultSinkMonitor
+                    } else {
+                        AudioSelection::Disabled
+                    };
+                    return Ok(Some(sel));
+                }
+                PickerKey::Cancel => {
+                    return Err(anyhow::anyhow!("audio selection cancelled"));
+                }
+                PickerKey::Other => continue,
+            }
+            render(&mut stdout, cursor, &selected, false);
         }
     }
 
@@ -148,18 +407,48 @@ mod linux_main {
         let nodes = list_audio_nodes(capture_node_name)
             .await
             .unwrap_or_default();
-        let default_opt = cfg
-            .audio_target
-            .as_deref()
-            .and_then(|q| find_audio_node_index(&nodes, q))
-            .map(|i| i + 2)
-            .unwrap_or_else(|| {
-                if cfg.audio_mode == AudioMode::Disabled {
-                    0
-                } else {
-                    1
+        let mut default_opts = Vec::new();
+        for q in &cfg.audio_targets {
+            if let Some(i) = find_audio_node_index(&nodes, q) {
+                let opt = i + 2;
+                if !default_opts.contains(&opt) {
+                    default_opts.push(opt);
                 }
+            }
+        }
+        if let Some(q) = cfg.audio_target.as_deref()
+            && let Some(i) = find_audio_node_index(&nodes, q)
+        {
+            let opt = i + 2;
+            if !default_opts.contains(&opt) {
+                default_opts.push(opt);
+            }
+        }
+        if default_opts.is_empty() {
+            default_opts.push(if cfg.audio_mode == AudioMode::Disabled {
+                0
+            } else {
+                1
             });
+        }
+
+        if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            let nodes_cloned = nodes.clone();
+            let defaults_cloned = default_opts.clone();
+            if let Some(sel) = tokio::task::spawn_blocking(move || {
+                run_tui_audio_picker(&nodes_cloned, &defaults_cloned)
+            })
+            .await??
+            {
+                return Ok(sel);
+            }
+        }
+
+        let default_str = default_opts
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
 
         println!("\n=== Audio Source Selection ===");
         println!("  [0] No audio (video only)");
@@ -167,7 +456,7 @@ mod linux_main {
         for (i, node) in nodes.iter().enumerate() {
             println!("  [{}] {}", i + 2, format_audio_node_line(node));
         }
-        print!("Select option [{default_opt}]: ");
+        print!("Select option(s), comma-separated to mix (e.g. 2,3) [{default_str}]: ");
         io::stdout().flush()?;
 
         let line = tokio::task::spawn_blocking(|| {
@@ -176,24 +465,11 @@ mod linux_main {
             s
         })
         .await?;
-        let choice = line.trim();
-        let selected_idx = if choice.is_empty() {
-            default_opt
-        } else {
-            match choice.parse::<usize>() {
-                Ok(n) if n <= nodes.len() + 1 => n,
-                _ => {
-                    println!("Unrecognized choice; using default option [{default_opt}].");
-                    default_opt
-                }
-            }
-        };
-
-        Ok(match selected_idx {
-            0 => AudioSelection::Disabled,
-            1 => AudioSelection::DefaultSinkMonitor,
-            n => AudioSelection::from_node(&nodes[n - 2]),
-        })
+        Ok(parse_audio_picker_choice(
+            line.trim(),
+            &nodes,
+            &default_opts,
+        ))
     }
 
     async fn try_copy_to_clipboard(text: &str) -> bool {
@@ -298,11 +574,11 @@ mod linux_main {
             AudioSelection::Disabled
         } else if cli.audio_default_sink {
             AudioSelection::DefaultSinkMonitor
-        } else if let Some(ref query) = cli.audio_target {
+        } else if !cli.audio_target.is_empty() {
             let nodes = list_audio_nodes(&capture_node_name)
                 .await
                 .context("failed to list PipeWire audio nodes")?;
-            resolve_audio_target(&nodes, query).ok_or_else(|| {
+            resolve_audio_targets(&nodes, &cli.audio_target).map_err(|missing| {
                 let avail = if nodes.is_empty() {
                     "  (no PipeWire audio nodes found)".to_string()
                 } else {
@@ -312,7 +588,7 @@ mod linux_main {
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
-                anyhow::anyhow!("PipeWire audio target '{query}' not found. Available:\n{avail}")
+                anyhow::anyhow!("PipeWire audio target '{missing}' not found. Available:\n{avail}")
             })?
         } else {
             interactive_audio_picker(&capture_node_name, &effective).await?

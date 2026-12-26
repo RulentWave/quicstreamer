@@ -62,25 +62,42 @@ impl AudioTargetNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTargetSpec {
+    pub target_object: String,
+    pub capture_sink: bool,
+    pub label: String,
+}
+
+impl AudioTargetSpec {
+    pub fn from_node(node: &AudioTargetNode) -> Self {
+        Self {
+            target_object: node.pipewire_target(),
+            capture_sink: node.kind.capture_sink(),
+            label: format!("[{}] {}", node.kind.label(), node.display_name),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioSelection {
     /// Capture the default system output sink monitor via WirePlumber.
     DefaultSinkMonitor,
-    /// Capture a specific PipeWire node directly via `target-object`.
-    Target {
-        target_object: String,
-        capture_sink: bool,
-        label: String,
-    },
+    /// Capture one or more specific PipeWire nodes directly via `target-object`.
+    Targets(Vec<AudioTargetSpec>),
     /// Video only — do not start an audio pipeline.
     Disabled,
 }
 
 impl AudioSelection {
     pub fn from_node(node: &AudioTargetNode) -> Self {
-        Self::Target {
-            target_object: node.pipewire_target(),
-            capture_sink: node.kind.capture_sink(),
-            label: format!("[{}] {}", node.kind.label(), node.display_name),
+        Self::Targets(vec![AudioTargetSpec::from_node(node)])
+    }
+
+    pub fn from_nodes(nodes: &[&AudioTargetNode]) -> Self {
+        if nodes.is_empty() {
+            Self::Disabled
+        } else {
+            Self::Targets(nodes.iter().map(|n| AudioTargetSpec::from_node(n)).collect())
         }
     }
 }
@@ -182,6 +199,31 @@ pub fn find_audio_node_index(nodes: &[AudioTargetNode], query: &str) -> Option<u
 pub fn resolve_audio_target(nodes: &[AudioTargetNode], query: &str) -> Option<AudioSelection> {
     let idx = find_audio_node_index(nodes, query)?;
     Some(AudioSelection::from_node(&nodes[idx]))
+}
+
+pub fn resolve_audio_targets(
+    nodes: &[AudioTargetNode],
+    queries: &[String],
+) -> Result<AudioSelection, String> {
+    let mut specs: Vec<AudioTargetSpec> = Vec::new();
+    for query in queries {
+        let q = query.trim();
+        if q.is_empty() {
+            continue;
+        }
+        let Some(idx) = find_audio_node_index(nodes, q) else {
+            return Err(q.to_string());
+        };
+        let spec = AudioTargetSpec::from_node(&nodes[idx]);
+        if !specs.iter().any(|s| s.target_object == spec.target_object) {
+            specs.push(spec);
+        }
+    }
+    if specs.is_empty() {
+        Ok(AudioSelection::Disabled)
+    } else {
+        Ok(AudioSelection::Targets(specs))
+    }
 }
 
 async fn run_command_with_timeout(program: &str, args: &[&str]) -> Result<std::process::Output> {
@@ -349,35 +391,58 @@ mod tests {
 
         assert_eq!(
             resolve_audio_target(&nodes, "easyeffects_source"),
-            Some(AudioSelection::Target {
+            Some(AudioSelection::Targets(vec![AudioTargetSpec {
                 target_object: "easyeffects_source".into(),
                 capture_sink: false,
                 label: "[Source] Easy Effects Source".into(),
-            })
+            }]))
         );
         assert_eq!(
             resolve_audio_target(&nodes, "54"),
-            Some(AudioSelection::Target {
+            Some(AudioSelection::Targets(vec![AudioTargetSpec {
                 target_object: "alsa_output.headset".into(),
                 capture_sink: true,
                 label: "[Sink monitor] BlackShark V3 Pro".into(),
-            })
+            }]))
         );
         assert_eq!(
             resolve_audio_target(&nodes, "913"),
-            Some(AudioSelection::Target {
+            Some(AudioSelection::Targets(vec![AudioTargetSpec {
                 target_object: "913".into(),
                 capture_sink: false,
                 label: "[App] PengVIn".into(),
-            })
+            }]))
         );
         assert_eq!(
             resolve_audio_target(&nodes, "pengvin-game"),
-            Some(AudioSelection::Target {
+            Some(AudioSelection::Targets(vec![AudioTargetSpec {
                 target_object: "913".into(),
                 capture_sink: false,
                 label: "[App] PengVIn".into(),
-            })
+            }]))
+        );
+        // Multi-target resolution preserves order, deduplicates, and reports missing query.
+        assert_eq!(
+            resolve_audio_targets(
+                &nodes,
+                &["54".into(), "pengvin-game".into(), "913".into()]
+            ),
+            Ok(AudioSelection::Targets(vec![
+                AudioTargetSpec {
+                    target_object: "alsa_output.headset".into(),
+                    capture_sink: true,
+                    label: "[Sink monitor] BlackShark V3 Pro".into(),
+                },
+                AudioTargetSpec {
+                    target_object: "913".into(),
+                    capture_sink: false,
+                    label: "[App] PengVIn".into(),
+                },
+            ]))
+        );
+        assert_eq!(
+            resolve_audio_targets(&nodes, &["54".into(), "missing".into()]),
+            Err("missing".into())
         );
     }
 }

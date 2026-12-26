@@ -19,7 +19,7 @@ use qs_proto::{
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
 
-use crate::audio_pw::AudioSelection;
+use crate::audio_pw::{AudioSelection, AudioTargetSpec};
 use crate::config::{MAX_AV1_HEIGHT, MAX_AV1_WIDTH, MAX_H264_DIM, OpusFrameMs};
 
 const PIPELINE_STOP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -647,9 +647,9 @@ pub struct AudioPipeline {
     stopped: bool,
 }
 
-pub fn make_pipewire_audio_src(
+pub fn make_pipewire_audio_src_for_target(
     capture_node_name: &str,
-    selection: &AudioSelection,
+    target: Option<&AudioTargetSpec>,
 ) -> Result<gst::Element> {
     gst::init().context("failed to initialize GStreamer")?;
     let mut props = gst::Structure::builder("props")
@@ -658,29 +658,43 @@ pub fn make_pipewire_audio_src(
     let mut builder = gst::ElementFactory::make("pipewiresrc")
         .property("do-timestamp", true)
         .property("autoconnect", true);
-    match selection {
-        AudioSelection::DefaultSinkMonitor => {
+    match target {
+        None => {
             props = props.field("stream.capture.sink", true);
         }
-        AudioSelection::Target {
-            target_object,
-            capture_sink,
-            ..
-        } => {
+        Some(t) => {
             props = props.field("node.dont-fallback", true);
-            if *capture_sink {
+            if t.capture_sink {
                 props = props.field("stream.capture.sink", true);
             }
-            builder = builder.property("target-object", target_object.as_str());
-        }
-        AudioSelection::Disabled => {
-            return Err(anyhow!("cannot create audio pipeline when disabled"));
+            builder = builder.property("target-object", t.target_object.as_str());
         }
     }
     builder
         .property("stream-properties", props.build())
         .build()
         .context("failed to create audio pipewiresrc")
+}
+
+pub fn make_pipewire_audio_src(
+    capture_node_name: &str,
+    selection: &AudioSelection,
+) -> Result<gst::Element> {
+    match selection {
+        AudioSelection::DefaultSinkMonitor => {
+            make_pipewire_audio_src_for_target(capture_node_name, None)
+        }
+        AudioSelection::Targets(targets) if targets.len() == 1 => {
+            make_pipewire_audio_src_for_target(capture_node_name, Some(&targets[0]))
+        }
+        AudioSelection::Targets(targets) if targets.is_empty() => {
+            Err(anyhow!("cannot create audio pipeline with empty targets"))
+        }
+        AudioSelection::Targets(_) => Err(anyhow!(
+            "multiple audio targets require the audiomixer pipeline"
+        )),
+        AudioSelection::Disabled => Err(anyhow!("cannot create audio pipeline when disabled")),
+    }
 }
 
 impl AudioPipeline {
@@ -692,8 +706,27 @@ impl AudioPipeline {
         tx: mpsc::Sender<EncodedAudioFrame>,
         event_tx: mpsc::Sender<PipelineEvent>,
     ) -> Result<Self> {
-        let src = make_pipewire_audio_src(capture_node_name, selection)?;
-        Self::build_with_source(src, bitrate_bps, frame_ms, tx, event_tx)
+        match selection {
+            AudioSelection::DefaultSinkMonitor => {
+                let src = make_pipewire_audio_src_for_target(capture_node_name, None)?;
+                Self::build_with_sources(vec![src], bitrate_bps, frame_ms, tx, event_tx)
+            }
+            AudioSelection::Targets(targets) if !targets.is_empty() => {
+                let mut srcs = Vec::with_capacity(targets.len());
+                for (idx, target) in targets.iter().enumerate() {
+                    let node_name = if targets.len() == 1 {
+                        capture_node_name.to_string()
+                    } else {
+                        format!("{capture_node_name}-{idx}")
+                    };
+                    srcs.push(make_pipewire_audio_src_for_target(&node_name, Some(target))?);
+                }
+                Self::build_with_sources(srcs, bitrate_bps, frame_ms, tx, event_tx)
+            }
+            AudioSelection::Targets(_) | AudioSelection::Disabled => {
+                Err(anyhow!("cannot create audio pipeline when disabled"))
+            }
+        }
     }
 
     pub fn synthetic(
@@ -708,41 +741,26 @@ impl AudioPipeline {
             .property("samplesperbuffer", 960i32)
             .build()
             .context("failed to create audiotestsrc")?;
-        Self::build_with_source(src, bitrate_bps, frame_ms, tx, event_tx)
+        Self::build_with_sources(vec![src], bitrate_bps, frame_ms, tx, event_tx)
     }
 
-    fn build_with_source(
-        src: gst::Element,
+    fn build_with_sources(
+        srcs: Vec<gst::Element>,
         bitrate_bps: u32,
         frame_ms: OpusFrameMs,
         tx: mpsc::Sender<EncodedAudioFrame>,
         event_tx: mpsc::Sender<PipelineEvent>,
     ) -> Result<Self> {
+        if srcs.is_empty() {
+            return Err(anyhow!("audio pipeline requires at least one source"));
+        }
         let pipeline = gst::Pipeline::new();
-        let queue = gst::ElementFactory::make("queue")
-            .property("max-size-buffers", 0u32)
-            .property("max-size-bytes", 0u32)
-            .property("max-size-time", 200_000_000u64)
-            .property_from_str("leaky", "downstream")
-            .build()
-            .context("failed to create audio queue")?;
-        let convert = gst::ElementFactory::make("audioconvert")
-            .build()
-            .context("failed to create audioconvert")?;
-        let resample = gst::ElementFactory::make("audioresample")
-            .build()
-            .context("failed to create audioresample")?;
-        let capsfilter = gst::ElementFactory::make("capsfilter")
-            .property(
-                "caps",
-                gst::Caps::builder("audio/x-raw")
-                    .field("format", "S16LE")
-                    .field("rate", 48_000i32)
-                    .field("channels", 2i32)
-                    .build(),
-            )
-            .build()
-            .context("failed to create audio capsfilter")?;
+        let src_count = srcs.len();
+        let audio_caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "S16LE")
+            .field("rate", 48_000i32)
+            .field("channels", 2i32)
+            .build();
         let clamped_br = bitrate_bps.clamp(4_000, 650_000) as i32;
         let opusenc = gst::ElementFactory::make("opusenc")
             .property("bitrate", clamped_br)
@@ -759,8 +777,37 @@ impl AudioPipeline {
             .drop(true)
             .build();
 
-        pipeline
-            .add_many([
+        if src_count == 1 {
+            let src = srcs.into_iter().next().unwrap();
+            let queue = gst::ElementFactory::make("queue")
+                .property("max-size-buffers", 0u32)
+                .property("max-size-bytes", 0u32)
+                .property("max-size-time", 200_000_000u64)
+                .property_from_str("leaky", "downstream")
+                .build()
+                .context("failed to create audio queue")?;
+            let convert = gst::ElementFactory::make("audioconvert")
+                .build()
+                .context("failed to create audioconvert")?;
+            let resample = gst::ElementFactory::make("audioresample")
+                .build()
+                .context("failed to create audioresample")?;
+            let capsfilter = gst::ElementFactory::make("capsfilter")
+                .property("caps", audio_caps)
+                .build()
+                .context("failed to create audio capsfilter")?;
+            pipeline
+                .add_many([
+                    &src,
+                    &queue,
+                    &convert,
+                    &resample,
+                    &capsfilter,
+                    &opusenc,
+                    appsink.upcast_ref(),
+                ])
+                .context("failed to add audio pipeline elements")?;
+            gst::Element::link_many([
                 &src,
                 &queue,
                 &convert,
@@ -769,17 +816,67 @@ impl AudioPipeline {
                 &opusenc,
                 appsink.upcast_ref(),
             ])
-            .context("failed to add audio pipeline elements")?;
-        gst::Element::link_many([
-            &src,
-            &queue,
-            &convert,
-            &resample,
-            &capsfilter,
-            &opusenc,
-            appsink.upcast_ref(),
-        ])
-        .context("failed to link audio pipeline elements")?;
+            .context("failed to link audio pipeline elements")?;
+        } else {
+            let mixer = gst::ElementFactory::make("audiomixer")
+                .property("latency", 40_000_000u64)
+                .property("ignore-inactive-pads", true)
+                .property("output-buffer-duration", u64::from(frame_ms.as_u16()) * 1_000_000u64)
+                .build()
+                .context("failed to create audiomixer")?;
+            let out_convert = gst::ElementFactory::make("audioconvert")
+                .build()
+                .context("failed to create mixer audioconvert")?;
+            let out_caps = gst::ElementFactory::make("capsfilter")
+                .property("caps", audio_caps.clone())
+                .build()
+                .context("failed to create mixer audio capsfilter")?;
+
+            pipeline
+                .add_many([&mixer, &out_convert, &out_caps, &opusenc, appsink.upcast_ref()])
+                .context("failed to add mixer audio elements")?;
+            gst::Element::link_many([
+                &mixer,
+                &out_convert,
+                &out_caps,
+                &opusenc,
+                appsink.upcast_ref(),
+            ])
+            .context("failed to link mixer audio output chain")?;
+
+            for (idx, src) in srcs.into_iter().enumerate() {
+                let queue = gst::ElementFactory::make("queue")
+                    .name(format!("audio_q_{idx}"))
+                    .property("max-size-buffers", 0u32)
+                    .property("max-size-bytes", 0u32)
+                    .property("max-size-time", 200_000_000u64)
+                    .property_from_str("leaky", "downstream")
+                    .build()
+                    .context("failed to create audio branch queue")?;
+                let convert = gst::ElementFactory::make("audioconvert")
+                    .name(format!("audio_conv_{idx}"))
+                    .build()
+                    .context("failed to create audio branch audioconvert")?;
+                let resample = gst::ElementFactory::make("audioresample")
+                    .name(format!("audio_resamp_{idx}"))
+                    .build()
+                    .context("failed to create audio branch audioresample")?;
+                let capsfilter = gst::ElementFactory::make("capsfilter")
+                    .name(format!("audio_caps_{idx}"))
+                    .property("caps", audio_caps.clone())
+                    .build()
+                    .context("failed to create audio branch capsfilter")?;
+
+                pipeline
+                    .add_many([&src, &queue, &convert, &resample, &capsfilter])
+                    .context("failed to add audio branch elements")?;
+                gst::Element::link_many([&src, &queue, &convert, &resample, &capsfilter])
+                    .context("failed to link audio branch elements")?;
+                capsfilter
+                    .link(&mixer)
+                    .context("failed to link audio branch to audiomixer")?;
+            }
+        }
 
         appsink.set_callbacks(
             AppSinkCallbacks::builder()
@@ -804,7 +901,7 @@ impl AudioPipeline {
         start_pipeline(&pipeline, "audio")?;
         let bus_task = spawn_bus_watcher(&pipeline, PipelineSource::Audio, event_tx);
         info!(
-            "Started Opus audio pipeline ({clamped_br} bps, {}ms frames)",
+            "Started Opus audio pipeline ({src_count} source(s), {clamped_br} bps, {}ms frames)",
             frame_ms.as_u16()
         );
         Ok(Self {
@@ -889,11 +986,11 @@ mod tests {
 
         let sink = make_pipewire_audio_src(
             "qs-test-sink",
-            &AudioSelection::Target {
+            &AudioSelection::Targets(vec![AudioTargetSpec {
                 target_object: "easyeffects_sink".into(),
                 capture_sink: true,
                 label: "[Sink monitor] Easy Effects Sink".into(),
-            },
+            }]),
         )
         .unwrap();
         assert!(sink.property::<bool>("autoconnect"));
@@ -907,11 +1004,11 @@ mod tests {
 
         let app = make_pipewire_audio_src(
             "qs-test-app",
-            &AudioSelection::Target {
+            &AudioSelection::Targets(vec![AudioTargetSpec {
                 target_object: "913".into(),
                 capture_sink: false,
                 label: "[App] PengVIn".into(),
-            },
+            }]),
         )
         .unwrap();
         assert!(app.property::<bool>("autoconnect"));
@@ -924,6 +1021,25 @@ mod tests {
         assert!(app_props.get::<bool>("node.dont-fallback").unwrap());
 
         assert!(make_pipewire_audio_src("qs-test-off", &AudioSelection::Disabled).is_err());
+        assert!(make_pipewire_audio_src("qs-test-empty", &AudioSelection::Targets(vec![])).is_err());
+        assert!(
+            make_pipewire_audio_src(
+                "qs-test-multi",
+                &AudioSelection::Targets(vec![
+                    AudioTargetSpec {
+                        target_object: "easyeffects_sink".into(),
+                        capture_sink: true,
+                        label: "a".into(),
+                    },
+                    AudioTargetSpec {
+                        target_object: "913".into(),
+                        capture_sink: false,
+                        label: "b".into(),
+                    },
+                ]),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1113,5 +1229,38 @@ mod tests {
         assert!(!frame.data.is_empty());
         // Drop without calling .stop() to verify RAII teardown.
         drop(pipe);
+    }
+
+    #[tokio::test]
+    async fn audiomixer_combines_multiple_synthetic_sources_into_opus() {
+        gst::init().unwrap();
+        let (tx, mut rx) = mpsc::channel(32);
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+        let src1 = gst::ElementFactory::make("audiotestsrc")
+            .property("is-live", true)
+            .property("freq", 440.0f64)
+            .property("samplesperbuffer", 960i32)
+            .build()
+            .unwrap();
+        let src2 = gst::ElementFactory::make("audiotestsrc")
+            .property("is-live", true)
+            .property("freq", 660.0f64)
+            .property("samplesperbuffer", 960i32)
+            .build()
+            .unwrap();
+        let pipe = AudioPipeline::build_with_sources(
+            vec![src1, src2],
+            128_000,
+            OpusFrameMs::Ms20,
+            tx,
+            ev_tx,
+        )
+        .expect("audiomixer synthetic pipeline should start");
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!frame.data.is_empty());
+        pipe.stop().await;
     }
 }
