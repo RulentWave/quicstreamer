@@ -3,7 +3,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use qs_proto::{
     ALPN, AbrConfig, AudioCodec, AudioConfig, BitrateMode, ClientControl, CodecAvailability,
-    MediaKind, ServerControl, SessionTicket, SessionToken, VideoCodec, VideoConfig,
+    KeyframeReason, MediaKind, ServerControl, SessionTicket, SessionToken, VideoCodec, VideoConfig,
     read_control_msg, write_control_msg,
 };
 use qs_receiver::{
@@ -85,6 +85,104 @@ async fn wait_connected(v: &mut TestViewer) {
         }
     }
     panic!("viewer did not reach connected state");
+}
+
+async fn wait_video_config<F>(v: &mut TestViewer, timeout: Duration, mut pred: F) -> VideoConfig
+where
+    F: FnMut(&VideoConfig) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remain.is_zero(), "timed out waiting for VideoConfig");
+        match tokio::time::timeout(remain, v.event_rx.recv()).await {
+            Ok(Some(ClientEvent::VideoConfig(cfg))) if pred(&cfg) => return cfg,
+            Ok(Some(_)) => continue,
+            other => panic!("unexpected event while waiting for VideoConfig: {other:?}"),
+        }
+    }
+}
+
+async fn wait_audio_config<F>(
+    v: &mut TestViewer,
+    timeout: Duration,
+    mut pred: F,
+) -> Option<AudioConfig>
+where
+    F: FnMut(&Option<AudioConfig>) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remain.is_zero(), "timed out waiting for AudioConfig");
+        match tokio::time::timeout(remain, v.event_rx.recv()).await {
+            Ok(Some(ClientEvent::AudioConfig(cfg))) if pred(&cfg) => return cfg,
+            Ok(Some(_)) => continue,
+            other => panic!("unexpected event while waiting for AudioConfig: {other:?}"),
+        }
+    }
+}
+
+async fn wait_stats_matching<F>(v: &mut TestViewer, timeout: Duration, mut pred: F)
+where
+    F: FnMut(u32, Option<VideoCodec>) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remain.is_zero(), "timed out waiting for matching Stats");
+        match tokio::time::timeout(remain, v.event_rx.recv()).await {
+            Ok(Some(ClientEvent::Stats {
+                host_bitrate_kbps,
+                active_codec,
+                ..
+            })) if pred(host_bitrate_kbps, active_codec) => return,
+            Ok(Some(_)) => continue,
+            other => panic!("unexpected event while waiting for Stats: {other:?}"),
+        }
+    }
+}
+
+async fn wait_video_frame_matching(
+    rx: &mut mpsc::Receiver<MediaPayload>,
+    target_pts: u64,
+    optional_pts: Option<u64>,
+    timeout: Duration,
+) -> (bool, u64, usize) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remain.is_zero(),
+            "timed out waiting for video frame pts_us={target_pts}"
+        );
+        let MediaPayload(buf) = tokio::time::timeout(remain, rx.recv())
+            .await
+            .expect("timed out waiting for video payload")
+            .expect("video_rx closed");
+        let (kind, is_key, pts_us, data) = MediaPayload::decode(&buf).unwrap();
+        assert_eq!(kind, MediaKind::Video);
+        if pts_us == target_pts {
+            return (is_key, pts_us, data.len());
+        }
+        assert_eq!(
+            Some(pts_us),
+            optional_pts,
+            "unexpected out-of-order/stale video frame pts_us={pts_us} while waiting for {target_pts}"
+        );
+    }
+}
+
+async fn wait_pli_cooldown(last_pli: &mut Option<tokio::time::Instant>) {
+    // Respect both client PLI_THROTTLE (250ms) and server PliThrottler (350ms).
+    const COOLDOWN: Duration = Duration::from_millis(380);
+    if let Some(prev) = *last_pli {
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(prev);
+        if elapsed < COOLDOWN {
+            tokio::time::sleep(COOLDOWN - elapsed).await;
+        }
+    }
+    *last_pli = Some(tokio::time::Instant::now());
 }
 
 #[tokio::test]
@@ -710,4 +808,404 @@ async fn four_codec_auto_downgrade_upgrade_reject_unavailable_and_bitrate_modes(
         Err(CodecAvailability::NoHostEncoder)
     );
     limited_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn midstream_resolution_fps_codec_bitrate_and_audio_transitions_over_iroh() {
+    let (server, mut signals) = BroadcastServer::start_with_options(ServerOptions {
+        use_relays: false,
+        preferred_codec: VideoCodec::H264,
+        force_codec: None,
+        host_supported_codecs: vec![VideoCodec::Av1, VideoCodec::H264, VideoCodec::Vp9],
+        abr_config: AbrConfig::new(1_500, 12_000, 6_000).unwrap(),
+        bitrate_mode: BitrateMode::Abr,
+        fixed_bitrate_kbps: 6_000,
+        active_audio: Some(AudioConfig::default()),
+        limits: ServerLimits::default(),
+    })
+    .await
+    .unwrap();
+
+    let ticket_str = server.ticket.encode();
+    let mut v = connect_test_viewer(
+        &ticket_str,
+        "MidstreamIroh",
+        vec![VideoCodec::Av1, VideoCodec::H264, VideoCodec::Vp9],
+    )
+    .await;
+    wait_connected(&mut v).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), signals.pli_rx.recv())
+        .await
+        .expect("timed out waiting for initial PLI");
+    let mut last_pli = Some(tokio::time::Instant::now());
+
+    // 1. Initial H.264 stream (1280x720 @ 60) + Opus audio.
+    let cs0 = server.status_summary().await.2;
+    assert_eq!(cs0.codec, VideoCodec::H264);
+    let cfg0 = VideoConfig {
+        codec: VideoCodec::H264,
+        width: 1280,
+        height: 720,
+        fps: 60,
+        codec_string: "avc1.640028".into(),
+    };
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Video,
+            codec_id: VideoCodec::H264.id(),
+            codec_generation: cs0.generation,
+            is_keyframe: true,
+            pts_us: 1_000,
+            data: Bytes::from(vec![0x11u8; 2_000]),
+            video_config: Some(cfg0.clone()),
+        })
+        .await;
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Video,
+            codec_id: VideoCodec::H264.id(),
+            codec_generation: cs0.generation,
+            is_keyframe: false,
+            pts_us: 17_666,
+            data: Bytes::from(vec![0x12u8; 800]),
+            video_config: None,
+        })
+        .await;
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Audio,
+            codec_id: AudioCodec::Opus.id(),
+            codec_generation: 0,
+            is_keyframe: true,
+            pts_us: 20_000,
+            data: Bytes::from(vec![0xA1u8; 120]),
+            video_config: None,
+        })
+        .await;
+
+    assert_eq!(
+        wait_video_config(&mut v, Duration::from_secs(3), |c| c == &cfg0).await,
+        cfg0
+    );
+    let MediaPayload(p0k) = tokio::time::timeout(Duration::from_secs(3), v.video_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(MediaPayload::decode(&p0k).unwrap().1);
+    let MediaPayload(p0d) = tokio::time::timeout(Duration::from_secs(3), v.video_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!MediaPayload::decode(&p0d).unwrap().1);
+    let MediaPayload(a0) = tokio::time::timeout(Duration::from_secs(3), v.audio_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(MediaPayload::decode(&a0).unwrap().0, MediaKind::Audio);
+
+    // 2. Midstream resolution + FPS change via bump_video_generation().
+    let cs_res = server.bump_video_generation().await;
+    assert!(cs_res.generation > cs0.generation);
+    // Stale frame from old generation must be dropped.
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Video,
+            codec_id: VideoCodec::H264.id(),
+            codec_generation: cs0.generation,
+            is_keyframe: true,
+            pts_us: 99_999,
+            data: Bytes::from(vec![0xEEu8; 500]),
+            video_config: Some(cfg0),
+        })
+        .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), v.video_rx.recv())
+            .await
+            .is_err(),
+        "stale-generation frame must not reach viewer"
+    );
+
+    let cfg_res = VideoConfig {
+        codec: VideoCodec::H264,
+        width: 640,
+        height: 360,
+        fps: 30,
+        codec_string: "avc1.42e01f".into(),
+    };
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Video,
+            codec_id: VideoCodec::H264.id(),
+            codec_generation: cs_res.generation,
+            is_keyframe: true,
+            pts_us: 33_333,
+            data: Bytes::from(vec![0x21u8; 1_500]),
+            video_config: Some(cfg_res.clone()),
+        })
+        .await;
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Video,
+            codec_id: VideoCodec::H264.id(),
+            codec_generation: cs_res.generation,
+            is_keyframe: false,
+            pts_us: 66_666,
+            data: Bytes::from(vec![0x22u8; 600]),
+            video_config: None,
+        })
+        .await;
+    assert_eq!(
+        wait_video_config(&mut v, Duration::from_secs(3), |c| c == &cfg_res).await,
+        cfg_res
+    );
+    let MediaPayload(p1k) = tokio::time::timeout(Duration::from_secs(3), v.video_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(MediaPayload::decode(&p1k).unwrap().2, 33_333);
+    let MediaPayload(p1d) = tokio::time::timeout(Duration::from_secs(3), v.video_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(MediaPayload::decode(&p1d).unwrap().2, 66_666);
+
+    // 3. Midstream FPS-only change via bump_video_generation().
+    let cs_fps = server.bump_video_generation().await;
+    assert!(cs_fps.generation > cs_res.generation);
+    let cfg_fps = VideoConfig {
+        fps: 120,
+        ..cfg_res.clone()
+    };
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Video,
+            codec_id: VideoCodec::H264.id(),
+            codec_generation: cs_fps.generation,
+            is_keyframe: true,
+            pts_us: 100_000,
+            data: Bytes::from(vec![0x31u8; 1_200]),
+            video_config: Some(cfg_fps.clone()),
+        })
+        .await;
+    assert_eq!(
+        wait_video_config(&mut v, Duration::from_secs(3), |c| c.fps == 120).await,
+        cfg_fps
+    );
+    let MediaPayload(p2k) = tokio::time::timeout(Duration::from_secs(3), v.video_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(MediaPayload::decode(&p2k).unwrap().2, 100_000);
+
+    // 4. Midstream bitrate mode, fixed target, and ABR bounds.
+    let br_fixed = server.set_fixed_bitrate(9_500).await;
+    assert_eq!(br_fixed.kbps, 9_500);
+    assert_eq!(signals.bitrate_rx.borrow().kbps, 9_500);
+    wait_stats_matching(&mut v, Duration::from_secs(3), |br, _| br == 9_500).await;
+
+    let br_bounds_while_fixed = server.set_abr_bounds(2_000, 5_000).await.unwrap();
+    assert_eq!(br_bounds_while_fixed.kbps, 9_500);
+    let br_abr = server.set_bitrate_mode(BitrateMode::Abr).await;
+    assert_eq!(br_abr.kbps, 5_000);
+    wait_stats_matching(&mut v, Duration::from_secs(3), |br, _| br == 5_000).await;
+
+    // 5. Midstream codec switches: H.264 -> VP9 -> AV1.
+    let cs_vp9 = match server.set_preferred_codec(VideoCodec::Vp9).await.unwrap() {
+        CodecChangeOutcome::Switched(cs) => cs,
+        other => panic!("expected Switched(Vp9), got {other:?}"),
+    };
+    assert_eq!(cs_vp9.codec, VideoCodec::Vp9);
+    // Stale H.264 frame must be dropped.
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Video,
+            codec_id: VideoCodec::H264.id(),
+            codec_generation: cs_fps.generation,
+            is_keyframe: true,
+            pts_us: 110_000,
+            data: Bytes::from(vec![0xFFu8; 500]),
+            video_config: Some(cfg_fps),
+        })
+        .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), v.video_rx.recv())
+            .await
+            .is_err(),
+        "stale H.264 frame after VP9 switch must be dropped"
+    );
+
+    let cfg_vp9 = VideoConfig {
+        codec: VideoCodec::Vp9,
+        width: 640,
+        height: 360,
+        fps: 120,
+        codec_string: VideoCodec::Vp9.default_codec_string().into(),
+    };
+    // First VP9 keyframe advertises VideoConfigChanged(Vp9); unreliable datagrams may
+    // race ahead of the reliable control stream and be dropped by the H.264 filter, or
+    // arrive right after VideoConfigChanged updates expected_codec_id.
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Video,
+            codec_id: VideoCodec::Vp9.id(),
+            codec_generation: cs_vp9.generation,
+            is_keyframe: true,
+            pts_us: 120_000,
+            data: Bytes::from(vec![0x41u8; 1_400]),
+            video_config: Some(cfg_vp9.clone()),
+        })
+        .await;
+    assert_eq!(
+        wait_video_config(&mut v, Duration::from_secs(3), |c| {
+            c.codec == VideoCodec::Vp9
+        })
+        .await,
+        cfg_vp9
+    );
+    // Exercise receiver-initiated PLI recovery (respecting 350ms server PliThrottler).
+    wait_pli_cooldown(&mut last_pli).await;
+    v.cmd_tx
+        .send(ConnectionCommand::RequestKeyframe(
+            KeyframeReason::DecoderReset,
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), signals.pli_rx.recv())
+        .await
+        .expect("timed out waiting for VP9 recovery PLI")
+        .expect("pli_rx closed");
+
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Video,
+            codec_id: VideoCodec::Vp9.id(),
+            codec_generation: cs_vp9.generation,
+            is_keyframe: true,
+            pts_us: 124_000,
+            data: Bytes::from(vec![0x41u8; 1_400]),
+            video_config: Some(cfg_vp9.clone()),
+        })
+        .await;
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Video,
+            codec_id: VideoCodec::Vp9.id(),
+            codec_generation: cs_vp9.generation,
+            is_keyframe: false,
+            pts_us: 128_333,
+            data: Bytes::from(vec![0x42u8; 400]),
+            video_config: None,
+        })
+        .await;
+    let (k3, _, _) = wait_video_frame_matching(
+        &mut v.video_rx,
+        124_000,
+        Some(120_000),
+        Duration::from_secs(3),
+    )
+    .await;
+    assert!(k3);
+    let (d3, _, _) =
+        wait_video_frame_matching(&mut v.video_rx, 128_333, None, Duration::from_secs(3)).await;
+    assert!(!d3);
+
+    let cs_av1 = match server.set_preferred_codec(VideoCodec::Av1).await.unwrap() {
+        CodecChangeOutcome::Switched(cs) => cs,
+        other => panic!("expected Switched(Av1), got {other:?}"),
+    };
+    assert_eq!(cs_av1.codec, VideoCodec::Av1);
+    let cfg_av1 = VideoConfig {
+        codec: VideoCodec::Av1,
+        width: 640,
+        height: 360,
+        fps: 120,
+        codec_string: VideoCodec::Av1.default_codec_string().into(),
+    };
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Video,
+            codec_id: VideoCodec::Av1.id(),
+            codec_generation: cs_av1.generation,
+            is_keyframe: true,
+            pts_us: 150_000,
+            data: Bytes::from(vec![0x51u8; 1_600]),
+            video_config: Some(cfg_av1.clone()),
+        })
+        .await;
+    assert_eq!(
+        wait_video_config(&mut v, Duration::from_secs(3), |c| {
+            c.codec == VideoCodec::Av1
+        })
+        .await,
+        cfg_av1
+    );
+    wait_pli_cooldown(&mut last_pli).await;
+    v.cmd_tx
+        .send(ConnectionCommand::RequestKeyframe(
+            KeyframeReason::DecoderReset,
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), signals.pli_rx.recv())
+        .await
+        .expect("timed out waiting for AV1 recovery PLI")
+        .expect("pli_rx closed");
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Video,
+            codec_id: VideoCodec::Av1.id(),
+            codec_generation: cs_av1.generation,
+            is_keyframe: true,
+            pts_us: 154_000,
+            data: Bytes::from(vec![0x51u8; 1_600]),
+            video_config: Some(cfg_av1.clone()),
+        })
+        .await;
+    let (k4, _, _) = wait_video_frame_matching(
+        &mut v.video_rx,
+        154_000,
+        Some(150_000),
+        Duration::from_secs(3),
+    )
+    .await;
+    assert!(k4);
+
+    // 6. Midstream audio disable -> re-enable with updated frame_ms.
+    server.set_audio_config(None).await;
+    assert_eq!(
+        wait_audio_config(&mut v, Duration::from_secs(3), |c| c.is_none()).await,
+        None
+    );
+    let new_acfg = AudioConfig {
+        frame_ms: 10,
+        ..AudioConfig::default()
+    };
+    server.set_audio_config(Some(new_acfg.clone())).await;
+    assert_eq!(
+        wait_audio_config(&mut v, Duration::from_secs(3), |c| {
+            c.as_ref().is_some_and(|a| a.frame_ms == 10)
+        })
+        .await,
+        Some(new_acfg)
+    );
+    server
+        .send_frame(MediaFrame {
+            kind: MediaKind::Audio,
+            codec_id: AudioCodec::Opus.id(),
+            codec_generation: 0,
+            is_keyframe: true,
+            pts_us: 200_000,
+            data: Bytes::from(vec![0xA2u8; 96]),
+            video_config: None,
+        })
+        .await;
+    let MediaPayload(a1) = tokio::time::timeout(Duration::from_secs(3), v.audio_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(MediaPayload::decode(&a1).unwrap().2, 200_000);
+
+    let _ = v.cmd_tx.send(ConnectionCommand::Disconnect).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), v.task).await;
+    server.shutdown().await;
 }

@@ -2155,4 +2155,691 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
         pipe.stop().await;
     }
+
+    fn codec_string_prefix(codec: VideoCodec) -> &'static str {
+        match codec {
+            VideoCodec::Av1 => "av01.",
+            VideoCodec::H265 => "hev1.",
+            VideoCodec::H264 => "avc1.",
+            VideoCodec::Vp9 => "vp09.",
+        }
+    }
+
+    fn verify_codec_parser(codec: VideoCodec, data: &[u8]) -> bool {
+        match codec {
+            VideoCodec::Av1 => av1_codec_string_from_obu(data).is_some(),
+            VideoCodec::H264 => h264_codec_string_from_annexb(data).is_some(),
+            VideoCodec::H265 => h265_codec_string_from_annexb(data).is_some(),
+            VideoCodec::Vp9 => !data.is_empty(),
+        }
+    }
+
+    fn pick_alternate_qp(spec: &crate::encoder::QpSpec, cur: u32) -> Option<u32> {
+        if spec.min >= spec.max {
+            return None;
+        }
+        let clamped = cur.clamp(spec.min, spec.max);
+        if clamped < spec.max {
+            Some(clamped + 1)
+        } else {
+            Some(clamped - 1)
+        }
+    }
+
+    fn read_uint_prop(elem: &gst::Element, prop: &str) -> Option<u64> {
+        let pspec = elem.find_property(prop)?;
+        if pspec.is::<glib::ParamSpecUInt>() {
+            Some(u64::from(elem.property::<u32>(prop)))
+        } else if pspec.is::<glib::ParamSpecInt>() {
+            u64::try_from(elem.property::<i32>(prop)).ok()
+        } else if pspec.is::<glib::ParamSpecUInt64>() {
+            Some(elem.property::<u64>(prop))
+        } else if pspec.is::<glib::ParamSpecInt64>() {
+            u64::try_from(elem.property::<i64>(prop)).ok()
+        } else {
+            None
+        }
+    }
+
+    fn assert_no_bus_event(ev_rx: &mut mpsc::Receiver<PipelineEvent>, ctx: &str) {
+        if let Ok(ev) = ev_rx.try_recv() {
+            panic!("unexpected pipeline bus event during {ctx}: {ev:?}");
+        }
+    }
+
+    async fn recv_video_matching(
+        rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+        ev_rx: &mut mpsc::Receiver<PipelineEvent>,
+        timeout: Duration,
+        ctx: &str,
+        mut pred: impl FnMut(&EncodedVideoFrame) -> bool,
+    ) -> EncodedVideoFrame {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remain.is_zero(),
+                "timed out waiting for video frame ({ctx})"
+            );
+            tokio::select! {
+                ev = ev_rx.recv() => {
+                    match ev {
+                        Some(ev) => panic!("unexpected pipeline bus event while waiting ({ctx}): {ev:?}"),
+                        None => panic!("pipeline event channel closed unexpectedly while waiting ({ctx})"),
+                    }
+                }
+                res = tokio::time::timeout(remain, rx.recv()) => {
+                    let frame = res
+                        .unwrap_or_else(|_| panic!("timed out waiting for video frame ({ctx})"))
+                        .unwrap_or_else(|| panic!("video frame channel closed ({ctx})"));
+                    if pred(&frame) {
+                        return frame;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn assert_advancing_frames(
+        rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+        ev_rx: &mut mpsc::Receiver<PipelineEvent>,
+        prev_pts_hint: u64,
+        min_frames: usize,
+        timeout: Duration,
+        ctx: &str,
+    ) -> u64 {
+        let mut max_seen = prev_pts_hint;
+        while let Ok(f) = rx.try_recv() {
+            max_seen = max_seen.max(f.pts_us);
+        }
+        assert_no_bus_event(ev_rx, ctx);
+        let mut got = 0usize;
+        while got < min_frames {
+            let f =
+                recv_video_matching(rx, ev_rx, timeout, ctx, |frame| frame.pts_us > max_seen).await;
+            max_seen = f.pts_us;
+            got += 1;
+        }
+        assert_no_bus_event(ev_rx, ctx);
+        max_seen
+    }
+
+    struct ExpectedVideoFrame {
+        generation: u64,
+        width: u32,
+        height: u32,
+        codec: VideoCodec,
+        require_delta: bool,
+    }
+
+    async fn verify_video_pipeline_output(
+        rx: &mut mpsc::Receiver<EncodedVideoFrame>,
+        ev_rx: &mut mpsc::Receiver<PipelineEvent>,
+        exp: ExpectedVideoFrame,
+        ctx: &str,
+    ) -> u64 {
+        let kf =
+            recv_video_matching(rx, ev_rx, Duration::from_secs(6), ctx, |f| f.is_keyframe).await;
+        assert!(!kf.data.is_empty(), "{ctx}: empty keyframe");
+        assert_eq!(kf.width, exp.width, "{ctx}: width mismatch");
+        assert_eq!(kf.height, exp.height, "{ctx}: height mismatch");
+        assert_eq!(
+            kf.codec_generation, exp.generation,
+            "{ctx}: generation mismatch"
+        );
+        assert!(
+            kf.codec_string.starts_with(codec_string_prefix(exp.codec)),
+            "{ctx}: unexpected codec string {} for {:?}",
+            kf.codec_string,
+            exp.codec
+        );
+        assert!(
+            verify_codec_parser(exp.codec, &kf.data),
+            "{ctx}: keyframe bitstream failed parser check for {:?}",
+            exp.codec
+        );
+        let mut last_pts = kf.pts_us;
+        if exp.require_delta {
+            let d = recv_video_matching(rx, ev_rx, Duration::from_secs(4), ctx, |f| !f.is_keyframe)
+                .await;
+            assert_eq!(
+                d.codec_generation, exp.generation,
+                "{ctx}: delta generation mismatch"
+            );
+            last_pts = last_pts.max(d.pts_us);
+        }
+        assert_no_bus_event(ev_rx, ctx);
+        last_pts
+    }
+
+    enum StartOutcome {
+        Started {
+            pipe: Box<VideoPipeline>,
+            rx: mpsc::Receiver<EncodedVideoFrame>,
+            ev_rx: mpsc::Receiver<PipelineEvent>,
+        },
+        SkippedVulkan,
+    }
+
+    fn start_synthetic_with_vulkan_fallback(
+        candidates: &[&DiscoveredEncoder],
+        label: &str,
+        mut make_params: impl FnMut(&DiscoveredEncoder) -> VideoParams,
+    ) -> StartOutcome {
+        let mut last_vulkan_err = None;
+        for enc in candidates {
+            let (tx, rx) = mpsc::channel(32);
+            let (ev_tx, ev_rx) = mpsc::channel(16);
+            match VideoPipeline::synthetic(make_params(enc), tx, ev_tx, Arc::new(Notify::new())) {
+                Ok(pipe) => {
+                    return StartOutcome::Started {
+                        pipe: Box::new(pipe),
+                        rx,
+                        ev_rx,
+                    };
+                }
+                Err(err) if enc.kind == EncoderBackendKind::Vulkan => {
+                    eprintln!(
+                        "Vulkan encoder {} failed for {label}, trying fallback: {err:#}",
+                        enc.factory_name
+                    );
+                    last_vulkan_err = Some(err);
+                }
+                Err(err) => {
+                    panic!("encoder {} failed to start: {err:#}", enc.factory_name);
+                }
+            }
+        }
+        match last_vulkan_err {
+            Some(err) => eprintln!("skipping {label} after Vulkan fallback: {err:#}"),
+            None => eprintln!("skipping {label}: no candidate encoders"),
+        }
+        StartOutcome::SkippedVulkan
+    }
+
+    async fn assert_opus_framing(
+        pipe: &AudioPipeline,
+        rx: &mut mpsc::Receiver<EncodedAudioFrame>,
+        ev_rx: &mut mpsc::Receiver<PipelineEvent>,
+        expected: OpusFrameMs,
+        ctx: &str,
+    ) {
+        let val = pipe.opus_enc.property_value("frame-size");
+        let enum_class =
+            glib::EnumClass::with_type(val.type_()).expect("opusenc frame-size should be an enum");
+        let raw_ev = val.get::<&glib::EnumValue>().expect("enum value");
+        let nick = enum_class
+            .value(raw_ev.value())
+            .expect("known frame-size enum value")
+            .nick();
+        assert_eq!(nick, expected.gst_nick(), "{ctx}: frame-size nick mismatch");
+
+        // Warm up 1 frame, then sample 5 consecutive frames and check PTS cadence.
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{ctx}: timed out waiting for warmup Opus frame"))
+            .unwrap_or_else(|| panic!("{ctx}: audio channel closed"));
+        let mut pts_samples = Vec::with_capacity(5);
+        while pts_samples.len() < 5 {
+            tokio::select! {
+                ev = ev_rx.recv() => {
+                    match ev {
+                        Some(ev) => panic!("unexpected audio bus event during {ctx}: {ev:?}"),
+                        None => panic!("audio pipeline event channel closed unexpectedly during {ctx}"),
+                    }
+                }
+                res = tokio::time::timeout(Duration::from_secs(4), rx.recv()) => {
+                    let f = res
+                        .unwrap_or_else(|_| panic!("{ctx}: timed out waiting for Opus frame"))
+                        .unwrap_or_else(|| panic!("{ctx}: audio channel closed"));
+                    assert!(!f.data.is_empty(), "{ctx}: empty Opus frame");
+                    pts_samples.push(f.pts_us);
+                }
+            }
+        }
+        let expected_us = i64::from(expected.as_u16()) * 1_000;
+        let deltas: Vec<i64> = pts_samples
+            .windows(2)
+            .map(|w| w[1] as i64 - w[0] as i64)
+            .collect();
+        let avg_delta = deltas.iter().sum::<i64>() / deltas.len() as i64;
+        assert!(
+            (avg_delta - expected_us).abs() <= 2_000,
+            "{ctx}: expected avg Opus PTS delta ~{expected_us}us, got {avg_delta}us ({deltas:?})"
+        );
+        assert_no_bus_event(ev_rx, ctx);
+    }
+
+    #[tokio::test]
+    async fn hardware_midstream_resolution_fps_rate_control_qp_speed_and_codec_rebuild() {
+        let reg = EncoderRegistry::discover().expect("discover encoders");
+        let supported = reg.supported_codecs();
+        if supported.is_empty() {
+            return;
+        }
+        let primary_codec = if reg.has_codec(VideoCodec::H264) {
+            VideoCodec::H264
+        } else {
+            supported[0]
+        };
+
+        let primary_candidates: Vec<&DiscoveredEncoder> =
+            reg.encoders_for(primary_codec).iter().collect();
+        let (mut pipe, mut rx, mut ev_rx) = match start_synthetic_with_vulkan_fallback(
+            &primary_candidates,
+            &format!("primary {primary_codec:?}"),
+            |enc| VideoParams {
+                codec: primary_codec,
+                codec_generation: 1,
+                src_width: Some(1280),
+                src_height: Some(720),
+                max_width: 1280,
+                max_height: 720,
+                fps: 30,
+                bitrate_kbps: 2_000,
+                encoder_factory: Some(enc.factory_name.clone()),
+                rate_control: enc.effective_rate_control(RateControlMode::Cbr),
+                qp: None,
+                speed_preset: None,
+            },
+        ) {
+            StartOutcome::Started { pipe, rx, ev_rx } => (*pipe, rx, ev_rx),
+            StartOutcome::SkippedVulkan => return,
+        };
+        let primary_enc = pipe.encoder_info.clone();
+        let initial_rc = pipe.rate_control;
+
+        let mut last_pts = verify_video_pipeline_output(
+            &mut rx,
+            &mut ev_rx,
+            ExpectedVideoFrame {
+                generation: 1,
+                width: 1280,
+                height: 720,
+                codec: primary_codec,
+                require_delta: true,
+            },
+            "gen 1 initial 1280x720@30",
+        )
+        .await;
+
+        // Live bitrate changes.
+        for next_br in [4_000u32, 1_200u32] {
+            let upd = pipe.set_bitrate(next_br);
+            assert_eq!(pipe.bitrate_kbps, next_br);
+            if upd == LiveUpdate::Applied {
+                if primary_enc.rc_strategy == RateControlStrategy::SvtAv1 {
+                    let expected = compute_svtav1_rate_props(pipe.rate_control, next_br, pipe.qp);
+                    assert_eq!(
+                        read_uint_prop(&pipe.encoder, "target-bitrate"),
+                        Some(u64::from(expected.target_bitrate))
+                    );
+                } else if let Some(ref spec) = primary_enc.bitrate_spec {
+                    assert_eq!(
+                        read_uint_prop(&pipe.encoder, spec.property),
+                        Some(compute_bitrate_value(spec, next_br))
+                    );
+                }
+                last_pts = assert_advancing_frames(
+                    &mut rx,
+                    &mut ev_rx,
+                    last_pts,
+                    3,
+                    Duration::from_secs(4),
+                    &format!("live bitrate={next_br}"),
+                )
+                .await;
+            }
+        }
+
+        // Live speed preset change.
+        if let Some(ref spec) = primary_enc.speed_spec
+            && spec.live
+        {
+            let cur = spec.default_value;
+            let alt = match &spec.kind {
+                SpeedPresetKind::Enum(evs) => evs
+                    .iter()
+                    .map(|(v, _)| *v)
+                    .find(|&v| v >= spec.min as i32 && v <= spec.max as i32 && v as u32 != cur)
+                    .map(|v| v as u32),
+                SpeedPresetKind::Numeric => {
+                    if cur < spec.max {
+                        Some(cur + 1)
+                    } else if cur > spec.min {
+                        Some(cur - 1)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(next_speed) = alt {
+                assert_eq!(pipe.set_speed_preset(next_speed), LiveUpdate::Applied);
+                last_pts = assert_advancing_frames(
+                    &mut rx,
+                    &mut ev_rx,
+                    last_pts,
+                    3,
+                    Duration::from_secs(4),
+                    &format!("live speed={next_speed}"),
+                )
+                .await;
+            }
+        }
+
+        // Live rate-control & QP transitions.
+        if can_apply_rate_control_live(&primary_enc, RateControlMode::Cqp)
+            && can_apply_rate_control_live(&primary_enc, RateControlMode::Cbr)
+            && let Some(ref qp_spec) = primary_enc.qp_spec
+            && let Some(qp2) =
+                pick_alternate_qp(qp_spec, primary_enc.default_qp().unwrap_or(qp_spec.min))
+        {
+            let qp1 = primary_enc
+                .default_qp()
+                .unwrap_or(qp_spec.min)
+                .clamp(qp_spec.min, qp_spec.max);
+            assert_eq!(
+                pipe.set_rate_control(RateControlMode::Cqp, qp1),
+                LiveUpdate::Applied
+            );
+            assert_eq!(pipe.rate_control, RateControlMode::Cqp);
+            assert_eq!(pipe.qp, qp1);
+            assert_eq!(pipe.set_bitrate(3_300), LiveUpdate::Deferred);
+            assert_eq!(pipe.bitrate_kbps, 3_300);
+            assert_eq!(pipe.set_qp(qp2), LiveUpdate::Applied);
+            assert_eq!(pipe.qp, qp2);
+            match qp_spec.props {
+                QpProps::Single(prop) => {
+                    assert_eq!(read_uint_prop(&pipe.encoder, prop), Some(u64::from(qp2)));
+                }
+                QpProps::PerFrame { i, p, .. } => {
+                    assert_eq!(read_uint_prop(&pipe.encoder, i), Some(u64::from(qp2)));
+                    assert_eq!(read_uint_prop(&pipe.encoder, p), Some(u64::from(qp2)));
+                }
+            }
+            last_pts = assert_advancing_frames(
+                &mut rx,
+                &mut ev_rx,
+                last_pts,
+                3,
+                Duration::from_secs(4),
+                "live CQP",
+            )
+            .await;
+            assert_eq!(
+                pipe.set_rate_control(RateControlMode::Cbr, qp2),
+                LiveUpdate::Applied
+            );
+            assert_eq!(pipe.rate_control, RateControlMode::Cbr);
+            if let Some(ref spec) = primary_enc.bitrate_spec
+                && primary_enc.rc_strategy != RateControlStrategy::SvtAv1
+            {
+                assert_eq!(
+                    read_uint_prop(&pipe.encoder, spec.property),
+                    Some(compute_bitrate_value(spec, 3_300))
+                );
+            }
+            last_pts = assert_advancing_frames(
+                &mut rx,
+                &mut ev_rx,
+                last_pts,
+                3,
+                Duration::from_secs(4),
+                "live return to CBR",
+            )
+            .await;
+        }
+
+        // Live generation bump.
+        pipe.set_codec_generation(7);
+        let gen7 = recv_video_matching(
+            &mut rx,
+            &mut ev_rx,
+            Duration::from_secs(4),
+            "live gen 7 bump",
+            |f| f.codec_generation == 7 && f.pts_us > last_pts,
+        )
+        .await;
+        assert_eq!(gen7.codec_generation, 7);
+        assert_no_bus_event(&mut ev_rx, "live gen 7 bump");
+        pipe.stop().await;
+
+        // Midstream resolution & FPS rebuild: 1280x720@30 -> 640x360@60.
+        let (tx, mut rx) = mpsc::channel(32);
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let pipe = VideoPipeline::synthetic(
+            VideoParams {
+                codec: primary_codec,
+                codec_generation: 8,
+                src_width: Some(1280),
+                src_height: Some(720),
+                max_width: 640,
+                max_height: 360,
+                fps: 60,
+                bitrate_kbps: 2_000,
+                encoder_factory: Some(primary_enc.factory_name.clone()),
+                rate_control: initial_rc,
+                qp: None,
+                speed_preset: None,
+            },
+            tx,
+            ev_tx,
+            Arc::new(Notify::new()),
+        )
+        .expect("640x360@60 rebuild should start");
+        assert_eq!(pipe.fps, 60);
+        let pts8 = verify_video_pipeline_output(
+            &mut rx,
+            &mut ev_rx,
+            ExpectedVideoFrame {
+                generation: 8,
+                width: 640,
+                height: 360,
+                codec: primary_codec,
+                require_delta: true,
+            },
+            "gen 8 rebuild 640x360@60",
+        )
+        .await;
+        let _ = assert_advancing_frames(
+            &mut rx,
+            &mut ev_rx,
+            pts8,
+            3,
+            Duration::from_secs(4),
+            "gen 8 advancing 60fps",
+        )
+        .await;
+        pipe.stop().await;
+
+        // Midstream rebuild back to 1280x720@24.
+        let (tx, mut rx) = mpsc::channel(32);
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let pipe = VideoPipeline::synthetic(
+            VideoParams {
+                codec: primary_codec,
+                codec_generation: 9,
+                src_width: Some(1280),
+                src_height: Some(720),
+                max_width: 1280,
+                max_height: 720,
+                fps: 24,
+                bitrate_kbps: 2_000,
+                encoder_factory: Some(primary_enc.factory_name.clone()),
+                rate_control: initial_rc,
+                qp: None,
+                speed_preset: None,
+            },
+            tx,
+            ev_tx,
+            Arc::new(Notify::new()),
+        )
+        .expect("1280x720@24 rebuild should start");
+        assert_eq!(pipe.fps, 24);
+        let _ = verify_video_pipeline_output(
+            &mut rx,
+            &mut ev_rx,
+            ExpectedVideoFrame {
+                generation: 9,
+                width: 1280,
+                height: 720,
+                codec: primary_codec,
+                require_delta: true,
+            },
+            "gen 9 rebuild 1280x720@24",
+        )
+        .await;
+        pipe.stop().await;
+
+        // Midstream codec switch to a second available codec.
+        if let Some(&second_codec) = supported.iter().find(|&&c| c != primary_codec) {
+            let second_candidates: Vec<&DiscoveredEncoder> =
+                reg.encoders_for(second_codec).iter().collect();
+            if let StartOutcome::Started {
+                pipe,
+                mut rx,
+                mut ev_rx,
+            } = start_synthetic_with_vulkan_fallback(
+                &second_candidates,
+                &format!("second codec {second_codec:?}"),
+                |enc| VideoParams {
+                    codec: second_codec,
+                    codec_generation: 10,
+                    src_width: Some(640),
+                    src_height: Some(360),
+                    max_width: 640,
+                    max_height: 360,
+                    fps: 30,
+                    bitrate_kbps: 2_000,
+                    encoder_factory: Some(enc.factory_name.clone()),
+                    rate_control: enc.effective_rate_control(RateControlMode::Cbr),
+                    qp: None,
+                    speed_preset: None,
+                },
+            ) {
+                let _ = verify_video_pipeline_output(
+                    &mut rx,
+                    &mut ev_rx,
+                    ExpectedVideoFrame {
+                        generation: 10,
+                        width: 640,
+                        height: 360,
+                        codec: second_codec,
+                        require_delta: false,
+                    },
+                    "gen 10 second codec",
+                )
+                .await;
+                pipe.stop().await;
+            }
+        }
+
+        // Midstream alternate encoder switch for the primary codec.
+        let alt_candidates: Vec<&DiscoveredEncoder> = reg
+            .encoders_for(primary_codec)
+            .iter()
+            .filter(|e| e.factory_name != primary_enc.factory_name)
+            .collect();
+        if !alt_candidates.is_empty()
+            && let StartOutcome::Started {
+                pipe,
+                mut rx,
+                mut ev_rx,
+            } = start_synthetic_with_vulkan_fallback(
+                &alt_candidates,
+                &format!("alt encoder for {primary_codec:?}"),
+                |enc| VideoParams {
+                    codec: primary_codec,
+                    codec_generation: 11,
+                    src_width: Some(640),
+                    src_height: Some(360),
+                    max_width: 640,
+                    max_height: 360,
+                    fps: 30,
+                    bitrate_kbps: 2_000,
+                    encoder_factory: Some(enc.factory_name.clone()),
+                    rate_control: enc.effective_rate_control(RateControlMode::Cbr),
+                    qp: None,
+                    speed_preset: None,
+                },
+            )
+        {
+            let alt_name = pipe.encoder_info.factory_name.clone();
+            let _ = verify_video_pipeline_output(
+                &mut rx,
+                &mut ev_rx,
+                ExpectedVideoFrame {
+                    generation: 11,
+                    width: 640,
+                    height: 360,
+                    codec: primary_codec,
+                    require_delta: false,
+                },
+                &format!("gen 11 alt encoder {alt_name}"),
+            )
+            .await;
+            pipe.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn opusenc_midstream_bitrate_and_frame_ms_rebuilds() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let pipe = AudioPipeline::synthetic(128_000, OpusFrameMs::Ms20, tx, ev_tx)
+            .expect("opusenc synthetic pipeline should start");
+        assert_opus_framing(
+            &pipe,
+            &mut rx,
+            &mut ev_rx,
+            OpusFrameMs::Ms20,
+            "initial 20ms",
+        )
+        .await;
+
+        let mut last_pts = 0u64;
+        for (req, expected) in [
+            (64_000u32, 64_000i32),
+            (256_000u32, 256_000i32),
+            (0u32, MIN_AUDIO_BITRATE_BPS as i32),
+            (999_999u32, MAX_AUDIO_BITRATE_BPS as i32),
+            (128_000u32, 128_000i32),
+        ] {
+            pipe.set_bitrate(req);
+            assert_eq!(pipe.opus_enc.property::<i32>("bitrate"), expected);
+            while let Ok(f) = rx.try_recv() {
+                last_pts = last_pts.max(f.pts_us);
+            }
+            let mut got = 0usize;
+            while got < 3 {
+                let frame = tokio::time::timeout(Duration::from_secs(4), rx.recv())
+                    .await
+                    .expect("timed out waiting for Opus frame after bitrate change")
+                    .expect("audio channel closed");
+                assert!(!frame.data.is_empty());
+                if frame.pts_us > last_pts {
+                    last_pts = frame.pts_us;
+                    got += 1;
+                }
+            }
+            assert_no_bus_event(&mut ev_rx, &format!("opus bitrate={req}"));
+        }
+        pipe.stop().await;
+
+        // Midstream rebuild with 10ms Opus frames.
+        let (tx, mut rx) = mpsc::channel(32);
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let pipe10 =
+            AudioPipeline::synthetic_with_generation(128_000, OpusFrameMs::Ms10, 2, tx, ev_tx)
+                .expect("opusenc 10ms rebuild should start");
+        assert_opus_framing(
+            &pipe10,
+            &mut rx,
+            &mut ev_rx,
+            OpusFrameMs::Ms10,
+            "rebuild 10ms",
+        )
+        .await;
+        pipe10.stop().await;
+    }
 }

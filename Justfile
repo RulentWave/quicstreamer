@@ -26,6 +26,7 @@ qa-tui:
 qa-gpu:
     cargo test -p qs-sender --test gpu_matrix -- --nocapture
     cargo test -p qs-sender --lib hardware_
+    cargo test -p qs-sender --lib opusenc_
 
 # One-time setup for isolated Playwright Chromium browser E2E suite
 qa-browser-setup:

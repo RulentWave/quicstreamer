@@ -254,6 +254,8 @@ function createPlayerBrowserHarness({
         title: "",
         disabled: false,
         className: "",
+        width: id === "video-canvas" ? 0 : undefined,
+        height: id === "video-canvas" ? 0 : undefined,
         classList: {
           add: (...cs) => cs.forEach((c) => classes.add(c)),
           remove: (...cs) => cs.forEach((c) => classes.delete(c)),
@@ -280,7 +282,11 @@ function createPlayerBrowserHarness({
   const timers = new Map();
   const audioCtxCreated = [];
   const audioConfigureCalls = [];
+  const audioDecodersCreated = [];
+  const videoDecodersCreated = [];
+  const workletMessages = [];
   const sentMessages = [];
+  let rafQueue = [];
 
   class FakeWebSocket {
     static OPEN = 1;
@@ -320,9 +326,25 @@ function createPlayerBrowserHarness({
 
   class FakeAudioWorkletNode {
     constructor() {
-      this.port = { postMessage: () => {} };
+      this.port = {
+        postMessage: (msg) => {
+          workletMessages.push(msg);
+        },
+      };
     }
     connect() {}
+  }
+
+  class FakeEncodedVideoChunk {
+    constructor(init) {
+      Object.assign(this, init);
+    }
+  }
+
+  class FakeEncodedAudioChunk {
+    constructor(init) {
+      Object.assign(this, init);
+    }
   }
 
   class FakeAudioDecoder {
@@ -331,6 +353,11 @@ function createPlayerBrowserHarness({
     }
     constructor(init) {
       this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+      this.decodeCalls = [];
+      this.closed = false;
+      this.outputCb = init?.output || null;
+      audioDecodersCreated.push(this);
       if (onAudioDecoderCreated) onAudioDecoderCreated(this, init);
     }
     configure(cfg) {
@@ -338,8 +365,12 @@ function createPlayerBrowserHarness({
       if (onAudioConfigure) onAudioConfigure(cfg, audioConfigureCalls.length);
       this.state = "configured";
     }
+    decode(chunk) {
+      this.decodeCalls.push(chunk);
+    }
     close() {
       this.state = "closed";
+      this.closed = true;
     }
   }
 
@@ -348,14 +379,25 @@ function createPlayerBrowserHarness({
       if (onVideoIsConfigSupported) return onVideoIsConfigSupported(cfg);
       return { supported: true };
     }
-    constructor() {
+    constructor(init) {
       this.state = "unconfigured";
+      this.decodeQueueSize = 0;
+      this.configureCalls = [];
+      this.decodeCalls = [];
+      this.closed = false;
+      this.outputCb = init?.output || null;
+      videoDecodersCreated.push(this);
     }
-    configure() {
+    configure(cfg) {
+      this.configureCalls.push(cfg);
       this.state = "configured";
+    }
+    decode(chunk) {
+      this.decodeCalls.push(chunk);
     }
     close() {
       this.state = "closed";
+      this.closed = true;
     }
   }
 
@@ -384,7 +426,12 @@ function createPlayerBrowserHarness({
     AudioWorkletNode: FakeAudioWorkletNode,
     AudioDecoder: FakeAudioDecoder,
     VideoDecoder: FakeVideoDecoder,
-    requestAnimationFrame: () => 0,
+    EncodedVideoChunk: FakeEncodedVideoChunk,
+    EncodedAudioChunk: FakeEncodedAudioChunk,
+    requestAnimationFrame: (fn) => {
+      rafQueue.push(fn);
+      return rafQueue.length;
+    },
     setInterval: () => 0,
     setTimeout: (fn, delay) => {
       const id = nextTimerId++;
@@ -398,12 +445,21 @@ function createPlayerBrowserHarness({
   ctx.globalThis = ctx;
   vm.runInContext(code, ctx);
 
-  function makeAudioPacket() {
+  function makeAudioPacket(ptsUs = 0) {
     const ab = new ArrayBuffer(14);
     const dv = new DataView(ab);
     dv.setUint8(0, 2); // kind = audio
     dv.setUint8(1, 1);
-    dv.setBigUint64(2, 0n);
+    dv.setBigUint64(2, BigInt(ptsUs));
+    return ab;
+  }
+
+  function makeVideoPacket(isKey, ptsUs = 1000) {
+    const ab = new ArrayBuffer(14);
+    const dv = new DataView(ab);
+    dv.setUint8(0, 1); // kind = video
+    dv.setUint8(1, isKey ? 1 : 0);
+    dv.setBigUint64(2, BigInt(ptsUs));
     return ab;
   }
 
@@ -422,10 +478,38 @@ function createPlayerBrowserHarness({
     getEl,
     audioCtxCreated,
     audioConfigureCalls,
+    audioDecodersCreated,
+    videoDecodersCreated,
+    workletMessages,
     sentMessages,
     timers,
     makeAudioPacket,
+    makeVideoPacket,
     fireRetryTimers,
+    stepRaf: () => {
+      const pending = rafQueue;
+      rafQueue = [];
+      for (const fn of pending) fn();
+    },
+    sendVideoConfig: async ({ codec, width, height, fps, codec_string }) => {
+      wsInstance.onmessage({
+        data: JSON.stringify({
+          type: "video_config",
+          codec,
+          width,
+          height,
+          fps,
+          codec_string,
+        }),
+      });
+      await flushMicrotasks();
+    },
+    sendVideoPacket: (isKey, ptsUs = 1000) => {
+      wsInstance.onmessage({ data: makeVideoPacket(isKey, ptsUs) });
+    },
+    sendAudioPacket: (ptsUs = 2000) => {
+      wsInstance.onmessage({ data: makeAudioPacket(ptsUs) });
+    },
     sendAudioConfig: async (sampleRate, channels = 2, enabled = true) => {
       wsInstance.onmessage({
         data: JSON.stringify({
@@ -1291,4 +1375,181 @@ test("player.js isolates rejecting hev1 probe and keeps #st-res format consisten
   });
   await flushMicrotasks();
   assert.equal(h.getEl("st-res").textContent, "2560x1440 @ 120");
+});
+
+test("player.js handles midstream video codec switch, gates deltas until keyframe, and drops stale async probes", async () => {
+  let resolveVp9 = null;
+  const h = createPlayerBrowserHarness({
+    onVideoIsConfigSupported: async (cfg) => {
+      if (cfg.codec === "vp09.00.41.08") {
+        await new Promise((resolve) => {
+          resolveVp9 = resolve;
+        });
+        return { supported: true };
+      }
+      return { supported: true };
+    },
+  });
+  await flushMicrotasks();
+
+  // Wait for initial capability probe to finish (resolveVp9 if held during probe).
+  if (resolveVp9) {
+    const fn = resolveVp9;
+    resolveVp9 = null;
+    fn();
+    await flushMicrotasks();
+  }
+  assert.ok(h.getWs(), "WebSocket should connect after capability probe");
+
+  // 1. Initial H.264 stream with keyframe + delta.
+  await h.sendVideoConfig({
+    codec: "H.264",
+    width: 640,
+    height: 360,
+    fps: 30,
+    codec_string: "avc1.42e01f",
+  });
+  assert.equal(h.videoDecodersCreated.length, 1);
+  const d1 = h.videoDecodersCreated[0];
+  assert.equal(d1.configureCalls[0].codec, "avc1.42e01f");
+  h.sendVideoPacket(true, 1000);
+  h.sendVideoPacket(false, 2000);
+  assert.equal(d1.decodeCalls.length, 2);
+
+  // 2. Midstream switch to AV1 closes decoder #1, requests keyframe, gates deltas until keyframe.
+  const sentBefore = h.sentMessages.length;
+  await h.sendVideoConfig({
+    codec: "AV1",
+    width: 1280,
+    height: 720,
+    fps: 60,
+    codec_string: "av01.0.08M.08",
+  });
+  assert.equal(d1.closed, true);
+  assert.equal(h.videoDecodersCreated.length, 2);
+  const d2 = h.videoDecodersCreated[1];
+  assert.equal(d2.configureCalls[0].codec, "av01.0.08M.08");
+  assert.equal(h.getEl("st-codec").textContent, "AV1");
+  assert.equal(h.getEl("st-res").textContent, "1280x720 @ 60");
+  const reqKf = h.sentMessages
+    .slice(sentBefore)
+    .map((m) => JSON.parse(m))
+    .find((m) => m.type === "request_keyframe");
+  assert.ok(reqKf, "expected request_keyframe after codec switch");
+
+  h.sendVideoPacket(false, 3000);
+  assert.equal(d2.decodeCalls.length, 0, "delta before keyframe must be gated");
+  h.sendVideoPacket(true, 4000);
+  h.sendVideoPacket(false, 5000);
+  assert.equal(d2.decodeCalls.length, 2);
+  assert.equal(d2.decodeCalls[0].type, "key");
+  assert.equal(d2.decodeCalls[1].type, "delta");
+
+  // 3. Rapid racing switch: VP9 probe hangs while H.265 resolves immediately.
+  const vp9Promise = h.sendVideoConfig({
+    codec: "VP9",
+    width: 1280,
+    height: 720,
+    fps: 60,
+    codec_string: "vp09.00.41.08",
+  });
+  assert.ok(resolveVp9, "VP9 probe should be held in flight");
+  await h.sendVideoConfig({
+    codec: "H.265",
+    width: 1280,
+    height: 720,
+    fps: 60,
+    codec_string: "hev1.1.6.L120.90",
+  });
+  const finishVp9 = resolveVp9;
+  resolveVp9 = null;
+  finishVp9();
+  await vp9Promise;
+  await flushMicrotasks();
+
+  assert.equal(h.getEl("st-codec").textContent, "H.265");
+  const lastDecoder = h.videoDecodersCreated[h.videoDecodersCreated.length - 1];
+  assert.match(lastDecoder.configureCalls[0].codec, /^(hev1|hvc1)\./);
+  assert.equal(lastDecoder.closed, false);
+});
+
+test("player.js handles midstream resolution and fps changes in place and resizes canvas on decoded frames", async () => {
+  const h = createPlayerBrowserHarness({});
+  await flushMicrotasks();
+
+  await h.sendVideoConfig({
+    codec: "H.264",
+    width: 1280,
+    height: 720,
+    fps: 30,
+    codec_string: "avc1.640028",
+  });
+  assert.equal(h.videoDecodersCreated.length, 1);
+  const dec = h.videoDecodersCreated[0];
+  const canvas = h.getEl("video-canvas");
+
+  let closed1 = 0;
+  dec.outputCb({
+    displayWidth: 1280,
+    displayHeight: 720,
+    close: () => {
+      closed1 += 1;
+    },
+  });
+  h.stepRaf();
+  assert.equal(canvas.width, 1280);
+  assert.equal(canvas.height, 720);
+  assert.equal(closed1, 1);
+
+  // Midstream resolution + fps change with same codec_string updates HUD in place.
+  await h.sendVideoConfig({
+    codec: "H.264",
+    width: 640,
+    height: 360,
+    fps: 60,
+    codec_string: "avc1.640028",
+  });
+  assert.equal(h.videoDecodersCreated.length, 1);
+  assert.equal(dec.closed, false);
+  assert.equal(h.getEl("st-res").textContent, "640x360 @ 60");
+
+  let closed2 = 0;
+  dec.outputCb({
+    displayWidth: 640,
+    displayHeight: 360,
+    close: () => {
+      closed2 += 1;
+    },
+  });
+  h.stepRaf();
+  assert.equal(canvas.width, 640);
+  assert.equal(canvas.height, 360);
+  assert.equal(closed2, 1);
+});
+
+test("player.js handles midstream audio mute/disable and re-enable without leaking AudioContext", async () => {
+  const h = createPlayerBrowserHarness({});
+  await flushMicrotasks();
+
+  await h.sendAudioConfig(48000, 2, true);
+  assert.equal(h.audioCtxCreated.length, 1);
+  assert.equal(h.audioDecodersCreated.length, 1);
+  h.sendAudioPacket(1000);
+  assert.equal(h.audioDecodersCreated[0].decodeCalls.length, 1);
+
+  // Disable midstream: decoder closed, worklet reset, HUD Off, packets ignored.
+  await h.sendAudioConfig(48000, 2, false);
+  assert.equal(h.audioDecodersCreated[0].closed, true);
+  assert.ok(h.workletMessages.some((m) => m && m.type === "reset"));
+  assert.equal(h.getEl("st-audio").textContent, "Off");
+  h.sendAudioPacket(2000);
+  assert.equal(h.audioDecodersCreated[0].decodeCalls.length, 1);
+  assert.equal(h.audioDecodersCreated.length, 1);
+
+  // Re-enable midstream: reuses AudioContext and creates fresh AudioDecoder.
+  await h.sendAudioConfig(48000, 2, true);
+  assert.equal(h.audioCtxCreated.length, 1);
+  assert.equal(h.audioDecodersCreated.length, 2);
+  h.sendAudioPacket(3000);
+  assert.equal(h.audioDecodersCreated[1].decodeCalls.length, 1);
 });

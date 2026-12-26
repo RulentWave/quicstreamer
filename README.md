@@ -16,7 +16,7 @@ Ultra-low-latency (<100ms) P2P gaming and screen streaming from **Linux (Wayland
   - Auto-reconnects on transient network drops and exposes live stats (`H`) and fullscreen (`F` or double-click).
 - **`qs-sender` (`quicstreamer-host`)** — Linux host binary:
   - Interactive **Ratatui** terminal dashboard (startup audio picker, portal wait state, live controls, 60s video bitrate sparkline, viewers table, and collapsible/scrollable logs) with keyboard & mouse support. Falls back automatically to plain CLI logs when not attached to a TTY or when `--no-tui` / `--headless` is passed.
-  - `xdg-desktop-portal` ScreenCast picker via `zbus` (monitor or window, embedded cursor, persistent `restore_token`, live repick via `r` without dropping viewers).
+  - `xdg-desktop-portal` ScreenCast picker via `zbus` (monitor or window, embedded cursor, prompts on startup by default, optional `--restore` to reuse the saved `restore_token`, live repick via `r` without dropping viewers).
   - Direct PipeWire audio source picker via `pw-dump` + `pipewiresrc` `target-object`: pick/mix any output sink monitor, running app stream, virtual/hardware audio source, mute (`m`), or video-only (`--no-audio`).
   - Auto-discovered GStreamer encoders per codec (VA-API primary/secondary GPUs, Vulkan, NVENC, SVT-AV1, x264, x265, VP9) with live rate-control (`CBR`/`VBR`/`CQP`/`QVBR`), speed/quality preset, QP, ABR/Fixed bitrate, resolution/FPS cap, and Opus audio bitrate controls.
 
@@ -52,10 +52,10 @@ Inside the Ratatui dashboard:
 - `f` force keyframe · `c` copy ticket · `s` save settings to `~/.config/quicstreamer/config.toml` · `a` switch audio · `m` mute/unmute · `r` repick screen · `l` collapse/expand logs · `?` help · `q` quit
 - Codecs without a host encoder or unsupported by any connected viewer are grayed out and blocked from selection.
 
-To force the monitor/window picker again (ignoring saved `restore_token`):
+By default, `quicstreamer-host` opens the monitor/window picker on every launch (`--repick` is accepted for compatibility). To reuse the saved `restore_token` and skip the picker prompt:
 
 ```bash
-quicstreamer-host --repick
+quicstreamer-host --restore
 ```
 
 Config defaults live at `~/.config/quicstreamer/config.toml` (pass `--save-config` to persist CLI overrides).

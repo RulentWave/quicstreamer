@@ -165,8 +165,12 @@ mod linux_main {
         /// Disable Iroh relay servers (direct/local loopback QA only).
         #[arg(long)]
         no_relays: bool,
+        /// Always open the xdg-desktop-portal screen/window picker (default).
         #[arg(long)]
         repick: bool,
+        /// Reuse the saved xdg-desktop-portal restore token instead of prompting.
+        #[arg(long, conflicts_with = "repick")]
+        restore: bool,
         #[arg(long)]
         save_config: bool,
         /// Disable the Ratatui interface and run with plain CLI logs.
@@ -1085,6 +1089,14 @@ mod linux_main {
         }
     }
 
+    fn startup_restore_token(restore: bool, saved: Option<&str>) -> Option<String> {
+        if restore {
+            saved.map(ToOwned::to_owned)
+        } else {
+            None
+        }
+    }
+
     pub async fn run() -> Result<()> {
         let cli = Cli::parse();
         let use_tui = !cli.no_tui && io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -1258,11 +1270,7 @@ mod linux_main {
             }
         }
 
-        let restore_token = if cli.repick {
-            None
-        } else {
-            cfg.restore_token.clone()
-        };
+        let restore_token = startup_restore_token(cli.restore, cfg.restore_token.as_deref());
         let mut portal = if cli.synthetic {
             CaptureSource::Synthetic {
                 width: cfg.max_width.min(1280),
@@ -2912,6 +2920,32 @@ mod linux_main {
             assert_eq!(cli.width, Some(640));
             assert_eq!(cli.height, Some(360));
             assert_eq!(cli.fps, Some(30));
+        }
+
+        #[test]
+        fn cli_defaults_to_repick_and_supports_opt_in_restore() {
+            let default_cli = Cli::try_parse_from(["quicstreamer-host"]).unwrap();
+            assert!(!default_cli.restore);
+            assert!(!default_cli.repick);
+            assert_eq!(
+                startup_restore_token(default_cli.restore, Some("tok")),
+                None
+            );
+
+            let repick_cli = Cli::try_parse_from(["quicstreamer-host", "--repick"]).unwrap();
+            assert!(repick_cli.repick);
+            assert!(!repick_cli.restore);
+            assert_eq!(startup_restore_token(repick_cli.restore, Some("tok")), None);
+
+            let restore_cli = Cli::try_parse_from(["quicstreamer-host", "--restore"]).unwrap();
+            assert!(restore_cli.restore);
+            assert_eq!(
+                startup_restore_token(restore_cli.restore, Some("tok")),
+                Some("tok".into())
+            );
+            assert_eq!(startup_restore_token(restore_cli.restore, None), None);
+
+            assert!(Cli::try_parse_from(["quicstreamer-host", "--restore", "--repick"]).is_err());
         }
 
         #[test]
