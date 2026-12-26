@@ -60,6 +60,21 @@ fn open_pty_cloexec(ws: &libc::winsize) -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
+/// Witness proving GStreamer discovered at least one supported video encoder
+/// so PTY tests cannot spawn `quicstreamer-host` on encoderless CI runners.
+struct AvailableEncoder(VideoCodec);
+
+impl AvailableEncoder {
+    fn discover() -> Option<Self> {
+        let registry = EncoderRegistry::discover().unwrap();
+        registry.supported_codecs().into_iter().next().map(Self)
+    }
+
+    const fn codec(&self) -> VideoCodec {
+        self.0
+    }
+}
+
 struct PtySession {
     master: OwnedFd,
     child: Child,
@@ -70,11 +85,18 @@ struct PtySession {
 }
 
 impl PtySession {
-    fn spawn(args: &[&str], ticket_file: PathBuf, cols: u16, rows: u16) -> Self {
-        Self::spawn_with_removed_env(args, ticket_file, cols, rows, &[])
+    fn spawn(
+        encoder: &AvailableEncoder,
+        args: &[&str],
+        ticket_file: PathBuf,
+        cols: u16,
+        rows: u16,
+    ) -> Self {
+        Self::spawn_with_removed_env(encoder, args, ticket_file, cols, rows, &[])
     }
 
     fn spawn_with_removed_env(
+        _encoder: &AvailableEncoder,
         args: &[&str],
         ticket_file: PathBuf,
         cols: u16,
@@ -169,20 +191,48 @@ impl PtySession {
         .unwrap();
     }
 
-    async fn wait_for_ticket(&self, timeout: Duration) -> String {
+    fn read_valid_ticket(&self) -> Option<String> {
+        let text = fs::read_to_string(&self.ticket_file).ok()?;
+        let t = text.trim();
+        t.starts_with("qst1_").then(|| t.to_string())
+    }
+
+    fn output_tail(&self, max_chars: usize) -> String {
+        self.captured_text()
+            .chars()
+            .rev()
+            .take(max_chars)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>()
+    }
+
+    async fn wait_for_ticket(&mut self, timeout: Duration) -> String {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if let Ok(text) = fs::read_to_string(&self.ticket_file) {
-                let t = text.trim();
-                if t.starts_with("qst1_") {
-                    return t.to_string();
+            if let Some(ticket) = self.read_valid_ticket() {
+                return ticket;
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                if let Some(ticket) = self.read_valid_ticket() {
+                    return ticket;
                 }
+                if let Some(r) = self.reader.take() {
+                    let _ = r.join();
+                }
+                panic!(
+                    "host exited early ({status}) before writing ticket file {}; tail={}",
+                    self.ticket_file.display(),
+                    self.output_tail(500)
+                );
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!(
-            "timed out waiting for ticket file {}",
-            self.ticket_file.display()
+            "timed out waiting for ticket file {}; tail={}",
+            self.ticket_file.display(),
+            self.output_tail(500)
         );
     }
 
@@ -207,14 +257,7 @@ impl PtySession {
                 let status = self.child.wait().unwrap();
                 panic!(
                     "host did not exit cleanly within {timeout:?} (killed status={status:?}); tail={}",
-                    self.captured_text()
-                        .chars()
-                        .rev()
-                        .take(500)
-                        .collect::<String>()
-                        .chars()
-                        .rev()
-                        .collect::<String>()
+                    self.output_tail(500)
                 );
             }
             thread::sleep(Duration::from_millis(50));
@@ -255,17 +298,17 @@ async fn expect_event<F>(
 
 #[tokio::test]
 async fn pty_setup_standby_start_live_mute_stop_reconfigure_restart_same_ticket() {
-    let registry = EncoderRegistry::discover().unwrap();
-    let Some(codec) = registry.supported_codecs().into_iter().next() else {
+    let Some(encoder) = AvailableEncoder::discover() else {
         return;
     };
     let ticket_file =
         std::env::temp_dir().join(format!("qs-pty-ticket-{}.txt", std::process::id()));
     let _ = fs::remove_file(&ticket_file);
     let ticket_arg = ticket_file.to_string_lossy().to_string();
-    let codec_arg = codec.config_key();
+    let codec_arg = encoder.codec().config_key();
 
-    let pty = PtySession::spawn(
+    let mut pty = PtySession::spawn(
+        &encoder,
         &[
             "--synthetic",
             "--no-relays",
@@ -416,6 +459,9 @@ async fn pty_setup_standby_start_live_mute_stop_reconfigure_restart_same_ticket(
 
 #[tokio::test]
 async fn pty_tui_appends_debug_logs_to_file_without_ansi() {
+    let Some(encoder) = AvailableEncoder::discover() else {
+        return;
+    };
     const PRIOR_LINE: &str = "prior session line\n";
     let ticket_file =
         std::env::temp_dir().join(format!("qs-pty-log-ticket-{}.txt", std::process::id()));
@@ -427,7 +473,8 @@ async fn pty_tui_appends_debug_logs_to_file_without_ansi() {
     let ticket_arg = ticket_file.to_string_lossy().to_string();
     let log_arg = log_file.to_string_lossy().to_string();
 
-    let pty = PtySession::spawn_with_removed_env(
+    let mut pty = PtySession::spawn_with_removed_env(
+        &encoder,
         &[
             "--synthetic",
             "--no-relays",
