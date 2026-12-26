@@ -1,7 +1,7 @@
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -9,12 +9,13 @@ use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use futures::StreamExt;
 use gstreamer as gst;
+use gstreamer::glib;
 use gstreamer::prelude::*;
 use gstreamer_app::{AppSink, AppSinkCallbacks};
 use gstreamer_video::UpstreamForceKeyUnitEvent;
 use qs_proto::{
     VideoCodec, VideoConfig, av1_codec_string_from_obu, ensure_av1_sequence_header,
-    extract_av1_sequence_header, h264_codec_string_from_annexb,
+    extract_av1_sequence_header, h264_codec_string_from_annexb, h265_codec_string_from_annexb,
 };
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
@@ -22,7 +23,11 @@ use tracing::{debug, info, warn};
 use crate::audio_pw::{AudioSelection, AudioTargetSpec};
 use crate::config::{
     MAX_AUDIO_BITRATE_BPS, MAX_AV1_HEIGHT, MAX_AV1_WIDTH, MAX_H264_DIM, MIN_AUDIO_BITRATE_BPS,
-    OpusFrameMs,
+    OpusFrameMs, RateControlMode,
+};
+use crate::encoder::{
+    BitrateSpec, BitrateUnit, DiscoveredEncoder, EncoderBackendKind, EncoderRegistry, QpProps,
+    RateControlStrategy, SpeedPresetKind, SpeedPresetSpec,
 };
 
 const PIPELINE_STOP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -30,7 +35,14 @@ const PIPELINE_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipelineSource {
     Video { generation: u64 },
-    Audio,
+    Audio { generation: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveUpdate {
+    Applied,
+    Deferred,
+    NeedsRebuild,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +84,10 @@ pub struct VideoParams {
     pub max_height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    pub encoder_factory: Option<String>,
+    pub rate_control: RateControlMode,
+    pub qp: Option<u32>,
+    pub speed_preset: Option<u32>,
 }
 
 /// Safe `key-int-max` clamped to GStreamer VA encoder range (`0..=1024`).
@@ -82,8 +98,8 @@ pub fn compute_key_int_max(fps: u32) -> u32 {
 /// Encoder hardware resolution limits.
 pub fn encoder_max_dims(codec: VideoCodec) -> (u32, u32) {
     match codec {
-        VideoCodec::Av1 => (MAX_AV1_WIDTH, MAX_AV1_HEIGHT),
-        VideoCodec::H264 => (MAX_H264_DIM, MAX_H264_DIM),
+        VideoCodec::Av1 | VideoCodec::H265 => (MAX_AV1_WIDTH, MAX_AV1_HEIGHT),
+        VideoCodec::H264 | VideoCodec::Vp9 => (MAX_H264_DIM, MAX_H264_DIM),
     }
 }
 
@@ -127,17 +143,18 @@ fn apply_dim_field(
 }
 
 /// Build raw video caps allowing zero-copy `memory:VAMemory` negotiation with a
-/// fallback system-memory `NV12` structure, using `IntRange` when portal omits `size`
+/// fallback system-memory structure, using `IntRange` when portal omits `size`
 /// (and scalar `128` when `max <= 128` since GStreamer `IntRange` requires `min < max`).
-pub fn build_raw_video_caps(
+pub fn build_raw_video_caps_for_format(
     target_dims: Option<(u32, u32)>,
     max_dims: (u32, u32),
     fps: u32,
+    format: &str,
     has_vapostproc: bool,
     is_synthetic: bool,
 ) -> gst::Caps {
     let make_struct = |with_va: bool| {
-        let mut s = gst::Structure::builder("video/x-raw").field("format", "NV12");
+        let mut s = gst::Structure::builder("video/x-raw").field("format", format);
         s = apply_dim_field(s, "width", target_dims.map(|d| d.0), max_dims.0);
         s = apply_dim_field(s, "height", target_dims.map(|d| d.1), max_dims.1);
         if is_synthetic {
@@ -160,6 +177,23 @@ pub fn build_raw_video_caps(
     let (s_sys, f_sys) = make_struct(false);
     caps_mut.append_structure_full(s_sys, Some(f_sys));
     caps
+}
+
+pub fn build_raw_video_caps(
+    target_dims: Option<(u32, u32)>,
+    max_dims: (u32, u32),
+    fps: u32,
+    has_vapostproc: bool,
+    is_synthetic: bool,
+) -> gst::Caps {
+    build_raw_video_caps_for_format(
+        target_dims,
+        max_dims,
+        fps,
+        "NV12",
+        has_vapostproc,
+        is_synthetic,
+    )
 }
 
 /// Non-blocking coded-frame forwarder that repairs inter-frame reference chains
@@ -243,9 +277,27 @@ fn start_pipeline(pipeline: &gst::Pipeline, label: &str) -> Result<()> {
     Ok(())
 }
 
+enum BusSource {
+    Video(Arc<AtomicU64>),
+    Audio(u64),
+}
+
+impl BusSource {
+    fn snapshot(&self) -> PipelineSource {
+        match self {
+            Self::Video(generation) => PipelineSource::Video {
+                generation: generation.load(Ordering::Acquire),
+            },
+            Self::Audio(generation) => PipelineSource::Audio {
+                generation: *generation,
+            },
+        }
+    }
+}
+
 fn spawn_bus_watcher(
     pipeline: &gst::Pipeline,
-    source: PipelineSource,
+    source: BusSource,
     event_tx: mpsc::Sender<PipelineEvent>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let bus = pipeline.bus()?;
@@ -257,14 +309,18 @@ fn spawn_bus_watcher(
                     let debug_str = err.debug().unwrap_or_default();
                     let _ = event_tx
                         .send(PipelineEvent::Error {
-                            source,
+                            source: source.snapshot(),
                             message: format!("{} ({})", err.error(), debug_str),
                         })
                         .await;
                     break;
                 }
                 gst::MessageView::Eos(_) => {
-                    let _ = event_tx.send(PipelineEvent::Eos { source }).await;
+                    let _ = event_tx
+                        .send(PipelineEvent::Eos {
+                            source: source.snapshot(),
+                        })
+                        .await;
                     break;
                 }
                 _ => {}
@@ -277,12 +333,14 @@ pub fn encoder_factory_name(codec: VideoCodec) -> &'static str {
     match codec {
         VideoCodec::Av1 => "vaav1enc",
         VideoCodec::H264 => "vah264enc",
+        VideoCodec::H265 => "vah265enc",
+        VideoCodec::Vp9 => "vp9enc",
     }
 }
 
 pub fn has_encoder_for(codec: VideoCodec) -> Result<bool> {
-    gst::init().context("failed to initialize GStreamer")?;
-    Ok(gst::ElementFactory::find(encoder_factory_name(codec)).is_some())
+    let reg = EncoderRegistry::discover()?;
+    Ok(reg.has_codec(codec))
 }
 
 pub fn make_pipewire_video_src(node_id: u32, keepalive_ms: i32) -> Result<gst::Element> {
@@ -295,10 +353,207 @@ pub fn make_pipewire_video_src(node_id: u32, keepalive_ms: i32) -> Result<gst::E
         .context("failed to create pipewiresrc")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SvtAv1RateProps {
+    target_bitrate: u32,
+    max_bitrate: u32,
+    crf: i32,
+}
+
+fn compute_svtav1_rate_props(mode: RateControlMode, bitrate_kbps: u32, qp: u32) -> SvtAv1RateProps {
+    let br = bitrate_kbps.clamp(100, 100_000);
+    match mode {
+        RateControlMode::Cbr => SvtAv1RateProps {
+            target_bitrate: br,
+            max_bitrate: br,
+            crf: -1,
+        },
+        RateControlMode::Vbr => SvtAv1RateProps {
+            target_bitrate: br,
+            max_bitrate: (br.saturating_mul(3) / 2).min(100_000),
+            crf: -1,
+        },
+        RateControlMode::Cqp | RateControlMode::Qvbr => SvtAv1RateProps {
+            target_bitrate: 0,
+            max_bitrate: 0,
+            crf: qp.clamp(1, 63) as i32,
+        },
+    }
+}
+
+fn apply_svtav1_props(encoder: &gst::Element, props: SvtAv1RateProps) {
+    if encoder.has_property("crf") {
+        encoder.set_property("crf", props.crf);
+    }
+    if encoder.has_property("target-bitrate") {
+        encoder.set_property("target-bitrate", props.target_bitrate);
+    }
+    if encoder.has_property("max-bitrate") {
+        encoder.set_property("max-bitrate", props.max_bitrate);
+    }
+}
+
+fn set_int_or_uint_prop(elem: &gst::Element, prop: &str, value: u64) {
+    let Some(pspec) = elem.find_property(prop) else {
+        return;
+    };
+    if let Ok(u) = pspec.clone().downcast::<glib::ParamSpecUInt>() {
+        let clamped = value.clamp(u64::from(u.minimum()), u64::from(u.maximum())) as u32;
+        elem.set_property(prop, clamped);
+    } else if let Ok(i) = pspec.clone().downcast::<glib::ParamSpecInt>() {
+        let min = i.minimum().max(0) as u64;
+        let max = i.maximum().max(0) as u64;
+        let clamped = value.clamp(min, max) as i32;
+        elem.set_property(prop, clamped);
+    } else if let Ok(u) = pspec.clone().downcast::<glib::ParamSpecUInt64>() {
+        elem.set_property(prop, value.clamp(u.minimum(), u.maximum()));
+    } else if let Ok(i) = pspec.clone().downcast::<glib::ParamSpecInt64>() {
+        let min = i.minimum().max(0) as u64;
+        let max = i.maximum().max(0) as u64;
+        elem.set_property(prop, value.clamp(min, max) as i64);
+    }
+}
+
+pub(crate) fn compute_bitrate_value(spec: &BitrateSpec, kbps: u32) -> u64 {
+    let raw = match spec.unit {
+        BitrateUnit::Kbps => u64::from(kbps),
+        BitrateUnit::Bps => u64::from(kbps).saturating_mul(1_000),
+    };
+    let capped = if spec.signed {
+        raw.min(i32::MAX as u64)
+    } else {
+        raw
+    };
+    capped.clamp(u64::from(spec.min), u64::from(spec.max))
+}
+
+pub(crate) fn resolve_speed_enum_nick(spec: &SpeedPresetSpec, val: u32) -> Option<&str> {
+    let clamped = val.clamp(spec.min, spec.max) as i32;
+    match &spec.kind {
+        SpeedPresetKind::Enum(evs) => evs
+            .iter()
+            .find(|(v, _)| *v == clamped)
+            .map(|(_, nick)| nick.as_str()),
+        SpeedPresetKind::Numeric => None,
+    }
+}
+
+pub(crate) fn can_apply_rate_control_live(info: &DiscoveredEncoder, mode: RateControlMode) -> bool {
+    if !info.supports_rate_control(mode) || !info.rate_control_live {
+        return false;
+    }
+    if mode.uses_bitrate() && !info.bitrate_is_live() {
+        return false;
+    }
+    if mode.uses_qp() && info.qp_spec.as_ref().is_some_and(|s| !s.live) {
+        return false;
+    }
+    true
+}
+
+fn apply_bitrate_for_mode(
+    encoder: &gst::Element,
+    info: &DiscoveredEncoder,
+    mode: RateControlMode,
+    kbps: u32,
+) {
+    if !mode.uses_bitrate() {
+        return;
+    }
+    let clamped = kbps.clamp(100, 2_048_000);
+    if info.rc_strategy == RateControlStrategy::SvtAv1 {
+        apply_svtav1_props(encoder, compute_svtav1_rate_props(mode, clamped, 35));
+    } else if let Some(ref spec) = info.bitrate_spec {
+        let raw = compute_bitrate_value(spec, clamped);
+        set_int_or_uint_prop(encoder, spec.property, raw);
+    }
+}
+
+fn apply_encoder_qp(
+    encoder: &gst::Element,
+    info: &DiscoveredEncoder,
+    mode: RateControlMode,
+    qp: u32,
+) {
+    let Some(spec) = info.qp_spec.as_ref() else {
+        return;
+    };
+    let clamped = u64::from(qp.clamp(spec.min, spec.max));
+    match spec.props {
+        QpProps::Single(prop) => set_int_or_uint_prop(encoder, prop, clamped),
+        QpProps::PerFrame { i, p, b } => {
+            set_int_or_uint_prop(encoder, i, clamped);
+            if mode == RateControlMode::Cqp {
+                set_int_or_uint_prop(encoder, p, clamped);
+                if let Some(b_prop) = b {
+                    set_int_or_uint_prop(encoder, b_prop, clamped);
+                }
+            }
+        }
+    }
+}
+
+/// Apply combined `(rate_control, bitrate_kbps, qp)` state atomically so initial
+/// pipeline creation and live `set_rate_control` transitions share one invariant.
+fn apply_rate_state(
+    encoder: &gst::Element,
+    info: &DiscoveredEncoder,
+    mode: RateControlMode,
+    bitrate_kbps: u32,
+    qp: u32,
+) {
+    match &info.rc_strategy {
+        RateControlStrategy::SvtAv1 => {
+            apply_svtav1_props(encoder, compute_svtav1_rate_props(mode, bitrate_kbps, qp));
+        }
+        RateControlStrategy::EnumProp { .. } | RateControlStrategy::X264Pass { .. } => {
+            if let Some((prop, nick)) = info.rc_strategy.enum_nick_for(mode) {
+                encoder.set_property_from_str(prop, nick);
+            }
+            if mode.uses_bitrate() {
+                apply_bitrate_for_mode(encoder, info, mode, bitrate_kbps);
+            }
+            if mode.uses_qp() {
+                apply_encoder_qp(encoder, info, mode, qp);
+            }
+        }
+        RateControlStrategy::Fixed => {
+            if mode.uses_bitrate() {
+                apply_bitrate_for_mode(encoder, info, mode, bitrate_kbps);
+            }
+        }
+    }
+}
+
+fn apply_encoder_speed(encoder: &gst::Element, info: &DiscoveredEncoder, val: u32) {
+    let Some(spec) = info.speed_spec.as_ref() else {
+        return;
+    };
+    match &spec.kind {
+        SpeedPresetKind::Enum(_) => {
+            if let Some(nick) = resolve_speed_enum_nick(spec, val) {
+                encoder.set_property_from_str(spec.property, nick);
+            }
+        }
+        SpeedPresetKind::Numeric => {
+            set_int_or_uint_prop(
+                encoder,
+                spec.property,
+                u64::from(val.clamp(spec.min, spec.max)),
+            );
+        }
+    }
+}
+
 pub struct VideoPipeline {
     pub codec: VideoCodec,
     pub codec_generation: u64,
+    codec_generation_shared: Arc<AtomicU64>,
     pub fps: u32,
+    pub encoder_info: DiscoveredEncoder,
+    pub rate_control: RateControlMode,
+    pub bitrate_kbps: u32,
+    pub qp: u32,
     pipeline: gst::Pipeline,
     encoder: gst::Element,
     appsink: AppSink,
@@ -342,6 +597,11 @@ impl VideoPipeline {
         event_tx: mpsc::Sender<PipelineEvent>,
         pli_notify: Arc<Notify>,
     ) -> Result<Self> {
+        let registry = EncoderRegistry::discover()?;
+        let enc_info = registry
+            .resolve(params.codec, params.encoder_factory.as_deref())
+            .cloned()
+            .ok_or_else(|| anyhow!("no GStreamer video encoder found for {:?}", params.codec))?;
         let is_synthetic = src.factory().is_some_and(|f| f.name() == "videotestsrc");
         let pipeline = gst::Pipeline::new();
         let queue = gst::ElementFactory::make("queue")
@@ -362,15 +622,21 @@ impl VideoPipeline {
             None
         };
 
-        let has_vapostproc = gst::ElementFactory::find("vapostproc").is_some();
-        let convert = if has_vapostproc {
-            gst::ElementFactory::make("vapostproc")
-                .build()
-                .context("failed to create vapostproc")?
+        let va_postproc = enc_info
+            .va_postproc_factory
+            .as_deref()
+            .and_then(|name| gst::ElementFactory::make(name).build().ok());
+        let has_vapostproc = va_postproc.is_some();
+
+        let (convert, scale) = if let Some(vp) = va_postproc {
+            (vp, None)
         } else {
-            gst::ElementFactory::make("videoconvert")
+            let vc = gst::ElementFactory::make("videoconvert")
                 .build()
-                .context("failed to create videoconvert")?
+                .context("failed to create videoconvert")?;
+            let vs = gst::ElementFactory::find("videoscale")
+                .and_then(|_| gst::ElementFactory::make("videoscale").build().ok());
+            (vc, vs)
         };
 
         let (enc_max_w, enc_max_h) = encoder_max_dims(params.codec);
@@ -380,10 +646,11 @@ impl VideoPipeline {
         let fallback_w = target_dims.map(|d| d.0).unwrap_or(max_w);
         let fallback_h = target_dims.map(|d| d.1).unwrap_or(max_h);
 
-        let raw_caps = build_raw_video_caps(
+        let raw_caps = build_raw_video_caps_for_format(
             target_dims,
             (max_w, max_h),
             params.fps,
+            enc_info.raw_format,
             has_vapostproc,
             is_synthetic,
         );
@@ -392,19 +659,73 @@ impl VideoPipeline {
             .build()
             .context("failed to create raw capsfilter")?;
 
+        let vulkan_upload = if enc_info.kind == EncoderBackendKind::Vulkan
+            && gst::ElementFactory::find("vulkanupload").is_some()
+        {
+            gst::ElementFactory::make("vulkanupload").build().ok()
+        } else {
+            None
+        };
+
         let key_int_max = compute_key_int_max(params.fps);
         let bitrate_kbps = params.bitrate_kbps.clamp(100, 2_048_000);
-        let (encoder, parser, out_caps) = match params.codec {
+        let effective_rc = enc_info.effective_rate_control(params.rate_control);
+        let effective_qp = params.qp.or_else(|| enc_info.default_qp()).unwrap_or(
+            if params.codec == VideoCodec::Av1 {
+                128
+            } else {
+                26
+            },
+        );
+
+        let encoder = gst::ElementFactory::make(&enc_info.factory_name)
+            .build()
+            .with_context(|| format!("failed to create encoder {}", enc_info.factory_name))?;
+
+        // Low-latency GOP & B-frame defaults tailored to each encoder family.
+        set_int_or_uint_prop(&encoder, "b-frames", 0);
+        if encoder.has_property("aud") {
+            encoder.set_property("aud", false);
+        }
+        set_int_or_uint_prop(&encoder, "key-int-max", u64::from(key_int_max));
+        set_int_or_uint_prop(&encoder, "idr-period", u64::from(key_int_max));
+        set_int_or_uint_prop(&encoder, "keyframe-max-dist", u64::from(key_int_max));
+        set_int_or_uint_prop(&encoder, "intra-period-length", u64::from(key_int_max));
+        if enc_info.factory_name == "svtav1enc" && encoder.has_property("intra-refresh-type") {
+            encoder.set_property_from_str("intra-refresh-type", "IDR");
+        }
+        if enc_info.factory_name == "vp9enc" {
+            if encoder.has_property("deadline") {
+                encoder.set_property("deadline", 1i64);
+            }
+            if encoder.has_property("lag-in-frames") {
+                encoder.set_property("lag-in-frames", 0i32);
+            }
+        }
+        if enc_info.factory_name == "av1enc" && encoder.has_property("lag-in-frames") {
+            encoder.set_property("lag-in-frames", 0u32);
+        }
+        if enc_info.factory_name == "x264enc" && encoder.has_property("tune") {
+            encoder.set_property_from_str("tune", "zerolatency");
+        }
+        if enc_info.factory_name == "x265enc" && encoder.has_property("tune") {
+            encoder.set_property_from_str("tune", "zerolatency");
+        }
+
+        // Apply combined rate control, bitrate, QP, and speed preset.
+        apply_rate_state(
+            &encoder,
+            &enc_info,
+            effective_rc,
+            bitrate_kbps,
+            effective_qp,
+        );
+        if let Some(speed) = params.speed_preset.or_else(|| enc_info.default_speed()) {
+            apply_encoder_speed(&encoder, &enc_info, speed);
+        }
+
+        let (parser, out_caps) = match params.codec {
             VideoCodec::Av1 => {
-                let enc = gst::ElementFactory::make("vaav1enc")
-                    .property("bitrate", bitrate_kbps)
-                    .property("key-int-max", key_int_max)
-                    .property("target-usage", 6u32)
-                    .build()
-                    .context("failed to create vaav1enc")?;
-                if enc.has_property("rate-control") {
-                    enc.set_property_from_str("rate-control", "cbr");
-                }
                 let parser = gst::ElementFactory::make("av1parse")
                     .build()
                     .context("failed to create av1parse")?;
@@ -412,20 +733,9 @@ impl VideoPipeline {
                     .field("stream-format", "obu-stream")
                     .field("alignment", "tu")
                     .build();
-                (enc, parser, caps)
+                (parser, caps)
             }
             VideoCodec::H264 => {
-                let enc = gst::ElementFactory::make("vah264enc")
-                    .property("bitrate", bitrate_kbps)
-                    .property("b-frames", 0u32)
-                    .property("key-int-max", key_int_max)
-                    .property("target-usage", 6u32)
-                    .property("aud", false)
-                    .build()
-                    .context("failed to create vah264enc")?;
-                if enc.has_property("rate-control") {
-                    enc.set_property_from_str("rate-control", "cbr");
-                }
                 let parser = gst::ElementFactory::make("h264parse")
                     .property("config-interval", -1i32)
                     .build()
@@ -434,7 +744,25 @@ impl VideoPipeline {
                     .field("stream-format", "byte-stream")
                     .field("alignment", "au")
                     .build();
-                (enc, parser, caps)
+                (parser, caps)
+            }
+            VideoCodec::H265 => {
+                let parser = gst::ElementFactory::make("h265parse")
+                    .property("config-interval", -1i32)
+                    .build()
+                    .context("failed to create h265parse")?;
+                let caps = gst::Caps::builder("video/x-h265")
+                    .field("stream-format", "byte-stream")
+                    .field("alignment", "au")
+                    .build();
+                (parser, caps)
+            }
+            VideoCodec::Vp9 => {
+                let parser = gst::ElementFactory::make("vp9parse")
+                    .build()
+                    .context("failed to create vp9parse")?;
+                let caps = gst::Caps::builder("video/x-vp9").build();
+                (parser, caps)
             }
         };
 
@@ -454,14 +782,15 @@ impl VideoPipeline {
         if let Some(ref vr) = videorate {
             elems.push(vr);
         }
-        elems.extend([
-            &convert,
-            &raw_capsfilter,
-            &encoder,
-            &parser,
-            &out_capsfilter,
-            appsink.upcast_ref(),
-        ]);
+        elems.push(&convert);
+        if let Some(ref vs) = scale {
+            elems.push(vs);
+        }
+        elems.push(&raw_capsfilter);
+        if let Some(ref vu) = vulkan_upload {
+            elems.push(vu);
+        }
+        elems.extend([&encoder, &parser, &out_capsfilter, appsink.upcast_ref()]);
 
         pipeline
             .add_many(&elems)
@@ -470,6 +799,8 @@ impl VideoPipeline {
 
         let codec = params.codec;
         let codec_generation = params.codec_generation;
+        let codec_generation_shared = Arc::new(AtomicU64::new(codec_generation));
+        let gen_for_cb = Arc::clone(&codec_generation_shared);
         let cached_av1_seq: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
         let cached_codec_str: Arc<Mutex<String>> =
             Arc::new(Mutex::new(codec.default_codec_string().to_string()));
@@ -530,12 +861,19 @@ impl VideoPipeline {
                             }
                             Bytes::copy_from_slice(raw)
                         }
+                        VideoCodec::H265 => {
+                            if is_keyframe && let Some(cs) = h265_codec_string_from_annexb(raw) {
+                                *cstr_for_cb.lock().unwrap() = cs;
+                            }
+                            Bytes::copy_from_slice(raw)
+                        }
+                        VideoCodec::Vp9 => Bytes::copy_from_slice(raw),
                     };
 
                     let codec_string = cstr_for_cb.lock().unwrap().clone();
                     let frame = EncodedVideoFrame {
                         codec,
-                        codec_generation,
+                        codec_generation: gen_for_cb.load(Ordering::Acquire),
                         is_keyframe,
                         pts_us,
                         width,
@@ -560,17 +898,17 @@ impl VideoPipeline {
         start_pipeline(&pipeline, "video")?;
         let bus_task = spawn_bus_watcher(
             &pipeline,
-            PipelineSource::Video {
-                generation: codec_generation,
-            },
+            BusSource::Video(Arc::clone(&codec_generation_shared)),
             event_tx,
         );
         info!(
-            "Started {:?} video pipeline gen={} ({}x{} cap, {} kbps, {} fps, gop={})",
+            "Started {:?} video pipeline via {} gen={} ({}x{} cap, rc={}, {} kbps, {} fps, gop={})",
             params.codec,
+            enc_info.factory_name,
             codec_generation,
             fallback_w,
             fallback_h,
+            effective_rc.display_name(),
             bitrate_kbps,
             params.fps,
             key_int_max
@@ -579,7 +917,12 @@ impl VideoPipeline {
         Ok(Self {
             codec: params.codec,
             codec_generation,
+            codec_generation_shared,
             fps: params.fps,
+            encoder_info: enc_info,
+            rate_control: effective_rc,
+            bitrate_kbps,
+            qp: effective_qp,
             pipeline,
             encoder,
             appsink,
@@ -588,10 +931,94 @@ impl VideoPipeline {
         })
     }
 
-    pub fn set_bitrate(&self, kbps: u32) {
+    pub fn set_codec_generation(&mut self, generation: u64) {
+        self.codec_generation = generation;
+        self.codec_generation_shared
+            .store(generation, Ordering::Release);
+    }
+
+    pub fn set_bitrate(&mut self, kbps: u32) -> LiveUpdate {
         let clamped = kbps.clamp(100, 2_048_000);
-        self.encoder.set_property("bitrate", clamped);
-        debug!("Updated encoder bitrate to {clamped} kbps");
+        self.bitrate_kbps = clamped;
+        if !self.rate_control.uses_bitrate() {
+            return LiveUpdate::Deferred;
+        }
+        if !self.encoder_info.bitrate_is_live() {
+            return LiveUpdate::NeedsRebuild;
+        }
+        apply_bitrate_for_mode(
+            &self.encoder,
+            &self.encoder_info,
+            self.rate_control,
+            clamped,
+        );
+        debug!(
+            "Updated {} bitrate to {clamped} kbps",
+            self.encoder_info.factory_name
+        );
+        LiveUpdate::Applied
+    }
+
+    pub fn set_rate_control(&mut self, mode: RateControlMode, qp: u32) -> LiveUpdate {
+        if !can_apply_rate_control_live(&self.encoder_info, mode) {
+            return LiveUpdate::NeedsRebuild;
+        }
+        let next_qp = if mode.uses_qp() {
+            let clamped = self
+                .encoder_info
+                .qp_spec
+                .as_ref()
+                .map_or(qp, |s| qp.clamp(s.min, s.max));
+            self.qp = clamped;
+            clamped
+        } else {
+            self.qp
+        };
+        apply_rate_state(
+            &self.encoder,
+            &self.encoder_info,
+            mode,
+            self.bitrate_kbps,
+            next_qp,
+        );
+        self.rate_control = mode;
+        debug!(
+            "Updated {} rate-control to {}",
+            self.encoder_info.factory_name,
+            mode.display_name()
+        );
+        LiveUpdate::Applied
+    }
+
+    pub fn set_qp(&mut self, qp: u32) -> LiveUpdate {
+        self.qp = qp;
+        if !self.rate_control.uses_qp() {
+            return LiveUpdate::Deferred;
+        }
+        let Some(ref spec) = self.encoder_info.qp_spec else {
+            return LiveUpdate::Deferred;
+        };
+        if !spec.live {
+            return LiveUpdate::NeedsRebuild;
+        }
+        apply_encoder_qp(&self.encoder, &self.encoder_info, self.rate_control, qp);
+        debug!("Updated {} QP to {qp}", self.encoder_info.factory_name);
+        LiveUpdate::Applied
+    }
+
+    pub fn set_speed_preset(&self, val: u32) -> LiveUpdate {
+        let Some(ref spec) = self.encoder_info.speed_spec else {
+            return LiveUpdate::Deferred;
+        };
+        if !spec.live {
+            return LiveUpdate::NeedsRebuild;
+        }
+        apply_encoder_speed(&self.encoder, &self.encoder_info, val);
+        debug!(
+            "Updated {} {} to {val}",
+            self.encoder_info.factory_name, spec.property
+        );
+        LiveUpdate::Applied
     }
 
     pub fn force_keyframe(&self) {
@@ -646,6 +1073,7 @@ impl Drop for VideoPipeline {
 
 pub struct AudioPipeline {
     pipeline: gst::Pipeline,
+    opus_enc: gst::Element,
     bus_task: Option<tokio::task::JoinHandle<()>>,
     stopped: bool,
 }
@@ -740,13 +1168,14 @@ impl AudioPipeline {
         selection: &AudioSelection,
         bitrate_bps: u32,
         frame_ms: OpusFrameMs,
+        generation: u64,
         tx: mpsc::Sender<EncodedAudioFrame>,
         event_tx: mpsc::Sender<PipelineEvent>,
     ) -> Result<Self> {
         match selection {
             AudioSelection::DefaultSinkMonitor => {
                 let src = make_pipewire_audio_src_for_target(capture_node_name, None)?;
-                Self::build_with_sources(vec![src], bitrate_bps, frame_ms, tx, event_tx)
+                Self::build_with_sources(vec![src], bitrate_bps, frame_ms, generation, tx, event_tx)
             }
             AudioSelection::Targets(targets) if !targets.is_empty() => {
                 let mut srcs = Vec::with_capacity(targets.len());
@@ -761,7 +1190,7 @@ impl AudioPipeline {
                         Some(target),
                     )?);
                 }
-                Self::build_with_sources(srcs, bitrate_bps, frame_ms, tx, event_tx)
+                Self::build_with_sources(srcs, bitrate_bps, frame_ms, generation, tx, event_tx)
             }
             AudioSelection::Targets(_) | AudioSelection::Disabled => {
                 Err(anyhow!("cannot create audio pipeline when disabled"))
@@ -781,13 +1210,14 @@ impl AudioPipeline {
             .property("samplesperbuffer", 960i32)
             .build()
             .context("failed to create audiotestsrc")?;
-        Self::build_with_sources(vec![src], bitrate_bps, frame_ms, tx, event_tx)
+        Self::build_with_sources(vec![src], bitrate_bps, frame_ms, 1, tx, event_tx)
     }
 
     fn build_with_sources(
         srcs: Vec<gst::Element>,
         bitrate_bps: u32,
         frame_ms: OpusFrameMs,
+        generation: u64,
         tx: mpsc::Sender<EncodedAudioFrame>,
         event_tx: mpsc::Sender<PipelineEvent>,
     ) -> Result<Self> {
@@ -933,16 +1363,23 @@ impl AudioPipeline {
         );
 
         start_pipeline(&pipeline, "audio")?;
-        let bus_task = spawn_bus_watcher(&pipeline, PipelineSource::Audio, event_tx);
+        let bus_task = spawn_bus_watcher(&pipeline, BusSource::Audio(generation), event_tx);
         info!(
             "Started Opus audio pipeline ({src_count} source(s), {clamped_br} bps, {}ms frames)",
             frame_ms.as_u16()
         );
         Ok(Self {
             pipeline,
+            opus_enc: opusenc,
             bus_task,
             stopped: false,
         })
+    }
+
+    pub fn set_bitrate(&self, bitrate_bps: u32) {
+        let clamped = bitrate_bps.clamp(MIN_AUDIO_BITRATE_BPS, MAX_AUDIO_BITRATE_BPS) as i32;
+        self.opus_enc.set_property("bitrate", clamped);
+        debug!("Updated Opus bitrate to {clamped} bps");
     }
 
     pub async fn stop(mut self) {
@@ -976,7 +1413,33 @@ impl Drop for AudioPipeline {
 
 #[cfg(test)]
 mod tests {
+    // CI runs `cargo test -p qs-sender -- --skip hardware_ --skip opusenc_` with only
+    // plugins-base and pipewire installed. Prefix plugin/GPU-requiring tests with `hardware_`
+    // or guard them with an early return when the plugin is absent.
     use super::*;
+
+    #[test]
+    fn svtav1_rate_props_preserve_vbr_headroom_and_clamp_cap() {
+        let cbr = compute_svtav1_rate_props(RateControlMode::Cbr, 8_000, 35);
+        assert_eq!(cbr.target_bitrate, 8_000);
+        assert_eq!(cbr.max_bitrate, 8_000);
+        assert_eq!(cbr.crf, -1);
+
+        let vbr = compute_svtav1_rate_props(RateControlMode::Vbr, 8_000, 35);
+        assert_eq!(vbr.target_bitrate, 8_000);
+        assert_eq!(vbr.max_bitrate, 12_000);
+        assert!(vbr.max_bitrate > vbr.target_bitrate);
+        assert_eq!(vbr.crf, -1);
+
+        let vbr_cap = compute_svtav1_rate_props(RateControlMode::Vbr, 90_000, 35);
+        assert_eq!(vbr_cap.target_bitrate, 90_000);
+        assert_eq!(vbr_cap.max_bitrate, 100_000);
+
+        let cqp = compute_svtav1_rate_props(RateControlMode::Cqp, 8_000, 28);
+        assert_eq!(cqp.target_bitrate, 0);
+        assert_eq!(cqp.max_bitrate, 0);
+        assert_eq!(cqp.crf, 28);
+    }
 
     #[test]
     fn fits_even_dimensions_and_clamps_gop() {
@@ -1178,7 +1641,7 @@ mod tests {
     async fn hardware_vaav1enc_encodes_and_responds_to_bitrate_and_pli() {
         let (tx, mut rx) = mpsc::channel(32);
         let (ev_tx, _ev_rx) = mpsc::channel(8);
-        let pipe = VideoPipeline::synthetic(
+        let mut pipe = VideoPipeline::synthetic(
             VideoParams {
                 codec: VideoCodec::Av1,
                 codec_generation: 1,
@@ -1188,6 +1651,10 @@ mod tests {
                 max_height: 360,
                 fps: 30,
                 bitrate_kbps: 2000,
+                encoder_factory: Some("vaav1enc".into()),
+                rate_control: RateControlMode::Cbr,
+                qp: None,
+                speed_preset: None,
             },
             tx,
             ev_tx,
@@ -1215,7 +1682,7 @@ mod tests {
         }
         assert!(saw_delta);
 
-        pipe.set_bitrate(1500);
+        assert_eq!(pipe.set_bitrate(1500), LiveUpdate::Applied);
         pipe.force_keyframe();
 
         let mut saw_forced = false;
@@ -1235,7 +1702,7 @@ mod tests {
     async fn hardware_vah264enc_encodes_annexb_with_sps() {
         let (tx, mut rx) = mpsc::channel(32);
         let (ev_tx, _ev_rx) = mpsc::channel(8);
-        let pipe = VideoPipeline::synthetic(
+        let mut pipe = VideoPipeline::synthetic(
             VideoParams {
                 codec: VideoCodec::H264,
                 codec_generation: 2,
@@ -1245,6 +1712,10 @@ mod tests {
                 max_height: 360,
                 fps: 30,
                 bitrate_kbps: 2000,
+                encoder_factory: Some("vah264enc".into()),
+                rate_control: RateControlMode::Cbr,
+                qp: None,
+                speed_preset: None,
             },
             tx,
             ev_tx,
@@ -1273,7 +1744,7 @@ mod tests {
         }
         assert!(saw_delta);
 
-        pipe.set_bitrate(1200);
+        assert_eq!(pipe.set_bitrate(1200), LiveUpdate::Applied);
         pipe.force_keyframe();
 
         let mut saw_forced = false;
@@ -1289,6 +1760,195 @@ mod tests {
         assert!(saw_forced);
     }
 
+    #[test]
+    fn hardware_encoder_discovery_finds_local_va_and_software_encoders() {
+        let reg = EncoderRegistry::discover().expect("discover encoders");
+        let supported = reg.supported_codecs();
+        assert!(supported.contains(&VideoCodec::Av1));
+        assert!(supported.contains(&VideoCodec::H264));
+        assert!(!reg.encoders_for(VideoCodec::Av1).is_empty());
+        assert!(!reg.encoders_for(VideoCodec::H264).is_empty());
+    }
+
+    #[tokio::test]
+    async fn hardware_va_h264_h265_expose_live_qp_spec_and_cqp_transitions() {
+        let reg = EncoderRegistry::discover().unwrap();
+        for (codec, factory) in [
+            (VideoCodec::H264, "vah264enc"),
+            (VideoCodec::H265, "vah265enc"),
+        ] {
+            let Some(enc) = reg.resolve(codec, Some(factory)) else {
+                continue;
+            };
+            assert!(enc.qp_spec.is_some(), "{factory} should expose qpi/qpp/qpb");
+            assert!(
+                enc.qp_spec.as_ref().unwrap().live,
+                "{factory} QP should be live"
+            );
+
+            let (tx, _rx) = mpsc::channel(8);
+            let (ev_tx, _ev_rx) = mpsc::channel(8);
+            let mut pipe = VideoPipeline::synthetic(
+                VideoParams {
+                    codec,
+                    codec_generation: 1,
+                    src_width: Some(640),
+                    src_height: Some(360),
+                    max_width: 640,
+                    max_height: 360,
+                    fps: 30,
+                    bitrate_kbps: 2_500,
+                    encoder_factory: Some(factory.into()),
+                    rate_control: RateControlMode::Cqp,
+                    qp: Some(24),
+                    speed_preset: None,
+                },
+                tx,
+                ev_tx,
+                Arc::new(Notify::new()),
+            )
+            .unwrap();
+            // Bitrate update in CQP is Deferred and updates stored bitrate_kbps without touching encoder.
+            assert_eq!(pipe.set_bitrate(3_200), LiveUpdate::Deferred);
+            assert_eq!(pipe.bitrate_kbps, 3_200);
+            assert_eq!(pipe.set_qp(28), LiveUpdate::Applied);
+            assert_eq!(pipe.encoder.property::<u32>("qpi"), 28);
+            assert_eq!(pipe.encoder.property::<u32>("qpp"), 28);
+            // Switching live CQP -> CBR applies stored bitrate_kbps.
+            assert_eq!(
+                pipe.set_rate_control(RateControlMode::Cbr, 28),
+                LiveUpdate::Applied
+            );
+            assert_eq!(pipe.encoder.property::<u32>("bitrate"), 3_200);
+            pipe.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn hardware_vah265enc_encodes_annexb_with_sps() {
+        let reg = EncoderRegistry::discover().unwrap();
+        if reg.resolve(VideoCodec::H265, Some("vah265enc")).is_none() {
+            return;
+        }
+        let (tx, mut rx) = mpsc::channel(32);
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+        let mut pipe = VideoPipeline::synthetic(
+            VideoParams {
+                codec: VideoCodec::H265,
+                codec_generation: 3,
+                src_width: Some(640),
+                src_height: Some(360),
+                max_width: 640,
+                max_height: 360,
+                fps: 30,
+                bitrate_kbps: 2000,
+                encoder_factory: Some("vah265enc".into()),
+                rate_control: RateControlMode::Cbr,
+                qp: None,
+                speed_preset: None,
+            },
+            tx,
+            ev_tx,
+            Arc::new(Notify::new()),
+        )
+        .expect("vah265enc synthetic pipeline should start");
+
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for H.265 frame")
+            .expect("H.265 channel closed");
+        assert!(first.is_keyframe);
+        assert!(
+            first.codec_string.starts_with("hev1."),
+            "unexpected H.265 codec string: {}",
+            first.codec_string
+        );
+        assert!(h265_codec_string_from_annexb(&first.data).is_some());
+        assert_eq!(pipe.set_bitrate(1500), LiveUpdate::Applied);
+        pipe.stop().await;
+    }
+
+    #[tokio::test]
+    async fn software_vp9enc_encodes_frames() {
+        let reg = EncoderRegistry::discover().unwrap();
+        if reg.resolve(VideoCodec::Vp9, Some("vp9enc")).is_none() {
+            return;
+        }
+        let (tx, mut rx) = mpsc::channel(32);
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+        let pipe = VideoPipeline::synthetic(
+            VideoParams {
+                codec: VideoCodec::Vp9,
+                codec_generation: 4,
+                src_width: Some(320),
+                src_height: Some(240),
+                max_width: 320,
+                max_height: 240,
+                fps: 30,
+                bitrate_kbps: 1000,
+                encoder_factory: Some("vp9enc".into()),
+                rate_control: RateControlMode::Cbr,
+                qp: None,
+                speed_preset: Some(8),
+            },
+            tx,
+            ev_tx,
+            Arc::new(Notify::new()),
+        )
+        .expect("vp9enc synthetic pipeline should start");
+
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for VP9 frame")
+            .expect("VP9 channel closed");
+        assert!(!first.data.is_empty());
+        assert!(first.codec_string.starts_with("vp09."));
+        pipe.stop().await;
+    }
+
+    #[tokio::test]
+    async fn vulkan_h264_encodes_if_available() {
+        let reg = EncoderRegistry::discover().unwrap();
+        let Some(vk) = reg
+            .encoders_for(VideoCodec::H264)
+            .iter()
+            .find(|e| e.kind == EncoderBackendKind::Vulkan)
+        else {
+            return;
+        };
+        let (tx, mut rx) = mpsc::channel(32);
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+        let Ok(pipe) = VideoPipeline::synthetic(
+            VideoParams {
+                codec: VideoCodec::H264,
+                codec_generation: 5,
+                src_width: Some(640),
+                src_height: Some(360),
+                max_width: 640,
+                max_height: 360,
+                fps: 30,
+                bitrate_kbps: 2000,
+                encoder_factory: Some(vk.factory_name.clone()),
+                rate_control: RateControlMode::Cbr,
+                qp: None,
+                speed_preset: None,
+            },
+            tx,
+            ev_tx,
+            Arc::new(Notify::new()),
+        ) else {
+            // Vulkan runtime may be unavailable inside headless/sandboxed environments.
+            return;
+        };
+
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for Vulkan H.264 frame")
+            .expect("Vulkan H.264 channel closed");
+        assert!(!first.data.is_empty());
+        pipe.stop().await;
+    }
+
     #[tokio::test]
     async fn opusenc_produces_20ms_frames_and_drop_stops_pipeline() {
         let (tx, mut rx) = mpsc::channel(32);
@@ -1300,6 +1960,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!frame.data.is_empty());
+        pipe.set_bitrate(192_000);
+        assert_eq!(pipe.opus_enc.property::<i32>("bitrate"), 192_000);
         // Drop without calling .stop() to verify RAII teardown.
         drop(pipe);
     }
@@ -1325,6 +1987,7 @@ mod tests {
             vec![src1, src2],
             128_000,
             OpusFrameMs::Ms20,
+            1,
             tx,
             ev_tx,
         )
@@ -1334,6 +1997,138 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!frame.data.is_empty());
+        pipe.stop().await;
+    }
+
+    #[test]
+    fn compute_bitrate_speed_enum_and_live_rc_matrix() {
+        let bps_signed = BitrateSpec {
+            property: "target-bitrate",
+            unit: BitrateUnit::Bps,
+            signed: true,
+            min: 0,
+            max: i32::MAX as u32,
+            live: true,
+        };
+        assert_eq!(compute_bitrate_value(&bps_signed, 6_000), 6_000_000);
+        assert_eq!(
+            compute_bitrate_value(&bps_signed, 3_000_000),
+            i32::MAX as u64
+        );
+        let kbps_capped = BitrateSpec {
+            property: "bitrate",
+            unit: BitrateUnit::Kbps,
+            signed: false,
+            min: 100,
+            max: 102_400,
+            live: false,
+        };
+        assert_eq!(compute_bitrate_value(&kbps_capped, 50), 100);
+        assert_eq!(compute_bitrate_value(&kbps_capped, 200_000), 102_400);
+
+        let enum_spec = SpeedPresetSpec {
+            property: "speed-preset",
+            kind: SpeedPresetKind::Enum(vec![
+                (0, "no-preset".into()),
+                (1, "ultrafast".into()),
+                (10, "placebo".into()),
+            ]),
+            min: 1,
+            max: 10,
+            default_value: 1,
+            live: false,
+            lower_is_better_quality: false,
+        };
+        assert_eq!(resolve_speed_enum_nick(&enum_spec, 0), Some("ultrafast"));
+        assert_eq!(resolve_speed_enum_nick(&enum_spec, 10), Some("placebo"));
+        assert_eq!(resolve_speed_enum_nick(&enum_spec, 5), None);
+
+        for rc_live in [false, true] {
+            for br_live in [false, true] {
+                for qp_live in [false, true] {
+                    let enc = DiscoveredEncoder {
+                        codec: VideoCodec::H264,
+                        factory_name: "fakeenc".into(),
+                        display_name: "Fake".into(),
+                        kind: EncoderBackendKind::Software,
+                        priority: 10,
+                        rate_control_modes: vec![
+                            RateControlMode::Cbr,
+                            RateControlMode::Vbr,
+                            RateControlMode::Cqp,
+                            RateControlMode::Qvbr,
+                        ],
+                        rc_strategy: RateControlStrategy::Fixed,
+                        rate_control_live: rc_live,
+                        bitrate_spec: Some(BitrateSpec {
+                            property: "bitrate",
+                            unit: BitrateUnit::Kbps,
+                            signed: false,
+                            min: 100,
+                            max: 50_000,
+                            live: br_live,
+                        }),
+                        speed_spec: None,
+                        qp_spec: Some(crate::encoder::QpSpec {
+                            props: QpProps::Single("qp"),
+                            min: 0,
+                            max: 51,
+                            default_value: 26,
+                            live: qp_live,
+                        }),
+                        va_postproc_factory: None,
+                        raw_format: "I420",
+                    };
+                    assert_eq!(
+                        can_apply_rate_control_live(&enc, RateControlMode::Cbr),
+                        rc_live && br_live
+                    );
+                    assert_eq!(
+                        can_apply_rate_control_live(&enc, RateControlMode::Vbr),
+                        rc_live && br_live
+                    );
+                    assert_eq!(
+                        can_apply_rate_control_live(&enc, RateControlMode::Cqp),
+                        rc_live && qp_live
+                    );
+                    assert_eq!(
+                        can_apply_rate_control_live(&enc, RateControlMode::Qvbr),
+                        rc_live && br_live && qp_live
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hardware_x265enc_builds_if_installed() {
+        let reg = EncoderRegistry::discover().unwrap();
+        if reg.resolve(VideoCodec::H265, Some("x265enc")).is_none() {
+            return;
+        }
+        let (tx, mut rx) = mpsc::channel(16);
+        let (ev_tx, _ev_rx) = mpsc::channel(8);
+        let pipe = VideoPipeline::synthetic(
+            VideoParams {
+                codec: VideoCodec::H265,
+                codec_generation: 9,
+                src_width: Some(320),
+                src_height: Some(240),
+                max_width: 320,
+                max_height: 240,
+                fps: 30,
+                bitrate_kbps: 1_000,
+                encoder_factory: Some("x265enc".into()),
+                rate_control: RateControlMode::Cbr,
+                qp: None,
+                speed_preset: None,
+            },
+            tx,
+            ev_tx,
+            Arc::new(Notify::new()),
+        )
+        .expect("x265enc synthetic pipeline should build without GType panics");
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
         pipe.stop().await;
     }
 }

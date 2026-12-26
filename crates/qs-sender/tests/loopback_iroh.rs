@@ -2,16 +2,44 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use qs_proto::{
-    ALPN, AbrConfig, AudioCodec, AudioConfig, ClientControl, MediaKind, ServerControl,
-    SessionTicket, SessionToken, VideoCodec, VideoConfig, read_control_msg, write_control_msg,
+    ALPN, AbrConfig, AudioCodec, AudioConfig, BitrateMode, ClientControl, CodecAvailability,
+    MediaKind, ServerControl, SessionTicket, SessionToken, VideoCodec, VideoConfig,
+    read_control_msg, write_control_msg,
 };
 use qs_receiver::{
     ClientEvent, ConnectionCommand, MediaPayload, SessionOptions,
     iroh_client::{self, MediaChannels, build_client_endpoint},
 };
-use qs_sender::server::{BroadcastServer, MediaFrame, ServerLimits};
+use qs_sender::server::{
+    BroadcastServer, CodecChangeOutcome, CodecState, MediaFrame, RollbackOutcome, ServerLimits,
+    ServerOptions,
+};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+
+async fn wait_for_codec(
+    rx: &mut watch::Receiver<CodecState>,
+    expected: VideoCodec,
+    timeout: Duration,
+) -> CodecState {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let cur = *rx.borrow_and_update();
+        if cur.codec == expected {
+            return cur;
+        }
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remain.is_zero(),
+            "timed out waiting for codec {expected:?}, got {:?}",
+            cur.codec
+        );
+        tokio::time::timeout(remain, rx.changed())
+            .await
+            .expect("timed out waiting for codec transition")
+            .expect("codec_rx closed");
+    }
+}
 
 struct TestViewer {
     cmd_tx: mpsc::Sender<ConnectionCommand>,
@@ -351,17 +379,32 @@ async fn multi_viewer_codec_negotiation_stale_gen_rollback_and_viewer_cap() {
     }
     assert!(rejected);
 
-    // Keep-active rollback (`restore_running_codec`) preserves running generation so frames flow.
-    server
-        .restore_running_codec(VideoCodec::Av1, cs1.generation)
-        .await;
-    let (_, _, cs_rb) = server.status_summary().await;
-    assert_eq!(cs_rb, cs1);
+    // Monotonic keep-active rollback (`restore_running_codec`) advances generation (never rewinds -> no ABA).
+    let cs_rb = server
+        .restore_running_codec(VideoCodec::Av1, cs2.generation)
+        .await
+        .expect("matching expected_gen should restore running codec monotonically");
+    assert_eq!(cs_rb.codec, VideoCodec::Av1);
+    assert!(cs_rb.generation > cs2.generation);
+    // Mismatched expected_gen must NOT clobber current state.
+    assert!(
+        server
+            .restore_running_codec(VideoCodec::H264, 999)
+            .await
+            .is_none()
+    );
+    // Delayed rollback targeting old generation cs2 must be Superseded (no ABA collision).
+    assert!(matches!(
+        server.rollback_codec_if_current(cs2.generation, None).await,
+        RollbackOutcome::Superseded(cur) if cur == cs_rb
+    ));
+    let (_, _, cs_after) = server.status_summary().await;
+    assert_eq!(cs_after, cs_rb);
     server
         .send_frame(MediaFrame {
             kind: MediaKind::Video,
             codec_id: VideoCodec::Av1.id(),
-            codec_generation: cs1.generation,
+            codec_generation: cs_rb.generation,
             is_keyframe: true,
             pts_us: 55_555,
             data: Bytes::from_static(&[9, 8, 7]),
@@ -486,4 +529,185 @@ async fn split_control_frame_survives_concurrent_writer_ticks() {
     conn.close(0u32.into(), b"done");
     client_ep.close().await;
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn four_codec_auto_downgrade_upgrade_reject_unavailable_and_bitrate_modes() {
+    let (server, mut signals) = BroadcastServer::start_with_options(ServerOptions {
+        use_relays: false,
+        preferred_codec: VideoCodec::Av1,
+        host_supported_codecs: vec![
+            VideoCodec::Av1,
+            VideoCodec::H265,
+            VideoCodec::H264,
+            VideoCodec::Vp9,
+        ],
+        abr_config: AbrConfig::new(1_500, 12_000, 6_000).unwrap(),
+        bitrate_mode: BitrateMode::Abr,
+        fixed_bitrate_kbps: 6_000,
+        active_audio: None,
+        limits: ServerLimits::default(),
+        force_codec: None,
+    })
+    .await
+    .unwrap();
+    let ticket_str = server.ticket.encode();
+
+    // Viewer 1 supports all 4 codecs -> stays AV1.
+    let mut v1 = connect_test_viewer(
+        &ticket_str,
+        "AllCodecs",
+        vec![
+            VideoCodec::Av1,
+            VideoCodec::H265,
+            VideoCodec::H264,
+            VideoCodec::Vp9,
+        ],
+    )
+    .await;
+    wait_connected(&mut v1).await;
+    assert_eq!(server.status_summary().await.2.codec, VideoCodec::Av1);
+
+    // Viewer 2 supports only H.265/H.264/VP9 -> auto-downgrades to H.265.
+    let mut v2 = connect_test_viewer(
+        &ticket_str,
+        "NoAv1",
+        vec![VideoCodec::H265, VideoCodec::H264, VideoCodec::Vp9],
+    )
+    .await;
+    wait_connected(&mut v2).await;
+    tokio::time::timeout(Duration::from_secs(2), signals.codec_rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let cs_h265 = server.status_summary().await.2;
+    assert_eq!(cs_h265.codec, VideoCodec::H265);
+
+    // bump_video_generation publishes monotonically onto codec_tx (never stays stale behind server).
+    let bumped = server.bump_video_generation().await;
+    assert!(bumped.generation > cs_h265.generation);
+    assert_eq!(signals.codec_rx.borrow().generation, bumped.generation);
+
+    // Attempting to select AV1 while v2 is connected must be rejected.
+    assert_eq!(
+        server.set_preferred_codec(VideoCodec::Av1).await,
+        Err(CodecAvailability::ViewerUnsupported {
+            supported: 1,
+            total: 2
+        })
+    );
+
+    // Viewer 3 supports only H.264/VP9 -> H.264; viewer 4 supports only VP9 -> VP9.
+    let mut v3 = connect_test_viewer(
+        &ticket_str,
+        "H264Vp9",
+        vec![VideoCodec::H264, VideoCodec::Vp9],
+    )
+    .await;
+    wait_connected(&mut v3).await;
+    assert_eq!(server.status_summary().await.2.codec, VideoCodec::H264);
+
+    // Stale rollback_codec_if_current must NOT clobber newer viewer downgrade,
+    // and DOES revert `preferred_codec` if it still matched the failed codec.
+    let forced_h265 = server.force_codec_state(VideoCodec::H265).await;
+    assert!(forced_h265.generation > bumped.generation);
+    let rb_stale = server
+        .rollback_codec_if_current(bumped.generation, Some((VideoCodec::Av1, VideoCodec::H265)))
+        .await;
+    assert!(matches!(rb_stale, RollbackOutcome::Superseded(cs) if cs.codec == VideoCodec::H265));
+    let snap_after_sup = server.status_snapshot().await;
+    assert_eq!(snap_after_sup.preferred_codec, VideoCodec::H265);
+    assert_eq!(snap_after_sup.codec_state.codec, VideoCodec::H265);
+    // Matching rollback_codec_if_current reverts both preferred and active codec.
+    let rb_cur = server
+        .rollback_codec_if_current(
+            forced_h265.generation,
+            Some((VideoCodec::H265, VideoCodec::Av1)),
+        )
+        .await;
+    assert!(matches!(rb_cur, RollbackOutcome::RolledBack(cs) if cs.codec == VideoCodec::H264));
+    assert_eq!(
+        server.status_snapshot().await.preferred_codec,
+        VideoCodec::Av1
+    );
+
+    let mut v4 = connect_test_viewer(&ticket_str, "Vp9Only", vec![VideoCodec::Vp9]).await;
+    wait_connected(&mut v4).await;
+    assert_eq!(server.status_summary().await.2.codec, VideoCodec::Vp9);
+
+    // Disconnecting incompatible viewers auto-upgrades back to preferred AV1 (wait on codec_rx).
+    for v in [v2, v3, v4] {
+        let _ = v.cmd_tx.send(ConnectionCommand::Disconnect).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), v.task).await;
+    }
+    wait_for_codec(
+        &mut signals.codec_rx,
+        VideoCodec::Av1,
+        Duration::from_secs(3),
+    )
+    .await;
+
+    // Invalid ABR bounds must return Err.
+    assert!(server.set_abr_bounds(10_000, 2_000).await.is_err());
+
+    // Fixed bitrate mode & ABR bounds controls return monotonic BitrateState.
+    let b1 = server.set_fixed_bitrate(20_000).await;
+    assert_eq!(b1.kbps, 20_000);
+    let snap_fixed = server.status_snapshot().await;
+    assert_eq!(snap_fixed.bitrate_mode, BitrateMode::Fixed);
+    assert_eq!(snap_fixed.bitrate_kbps, 20_000);
+    assert_eq!(
+        server.set_abr_bounds(2_000, 10_000).await.unwrap().kbps,
+        20_000
+    );
+    let b2 = server.set_bitrate_mode(BitrateMode::Abr).await;
+    assert_eq!(b2.kbps, 10_000);
+    assert!(b2.generation > b1.generation);
+    let snap_abr = server.status_snapshot().await;
+    assert_eq!(snap_abr.bitrate_mode, BitrateMode::Abr);
+    assert_eq!(snap_abr.bitrate_kbps, 10_000);
+    assert_eq!(snap_abr.abr_config.min_kbps, 2_000);
+    assert_eq!(snap_abr.abr_config.max_kbps, 10_000);
+
+    // Selecting VP9 manually works when all viewers support it.
+    let res = server.set_preferred_codec(VideoCodec::Vp9).await.unwrap();
+    assert!(matches!(
+        res,
+        CodecChangeOutcome::Switched(cs) if cs.codec == VideoCodec::Vp9
+    ));
+    assert_eq!(server.status_summary().await.2.codec, VideoCodec::Vp9);
+
+    let _ = v1.cmd_tx.send(ConnectionCommand::Disconnect).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), v1.task).await;
+    server.shutdown().await;
+
+    // Verify NoHostEncoder rejection and PinnedByForceCodec outcome.
+    let (pinned_srv, _psig) = BroadcastServer::start_with_options(ServerOptions {
+        use_relays: false,
+        preferred_codec: VideoCodec::H264,
+        force_codec: Some(VideoCodec::H264),
+        host_supported_codecs: vec![VideoCodec::H264],
+        ..ServerOptions::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        pinned_srv.set_preferred_codec(VideoCodec::Av1).await,
+        Ok(CodecChangeOutcome::PinnedByForceCodec(VideoCodec::H264))
+    );
+    pinned_srv.shutdown().await;
+
+    let (limited_srv, _lsig) = BroadcastServer::start_with_options(ServerOptions {
+        use_relays: false,
+        preferred_codec: VideoCodec::H264,
+        host_supported_codecs: vec![VideoCodec::H264],
+        ..ServerOptions::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        limited_srv.set_preferred_codec(VideoCodec::Av1).await,
+        Err(CodecAvailability::NoHostEncoder)
+    );
+    limited_srv.shutdown().await;
 }

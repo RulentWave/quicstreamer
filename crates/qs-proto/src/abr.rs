@@ -1,7 +1,25 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BitrateMode {
+    #[default]
+    Abr,
+    Fixed,
+}
+
+impl BitrateMode {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Abr => "ABR (Auto)",
+            Self::Fixed => "Fixed",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewerNetStats {
@@ -68,11 +86,14 @@ struct ViewerState {
 /// active viewer down to `config.min_kbps`.
 pub struct AbrController {
     config: AbrConfig,
+    mode: BitrateMode,
     target_kbps: u32,
     last_applied_kbps: u32,
     last_decrease: Option<Instant>,
     viewers: HashMap<u32, ViewerState>,
 }
+
+pub const MIN_MANUAL_BITRATE_KBPS: u32 = 100;
 
 const VIEWER_STALE_TIMEOUT: Duration = Duration::from_secs(3);
 const FRESH_INCREASE_WINDOW: Duration = Duration::from_millis(1_200);
@@ -96,6 +117,7 @@ impl AbrController {
                 max_kbps: max,
                 start_kbps: clamped_start,
             },
+            mode: BitrateMode::Abr,
             target_kbps: clamped_start,
             last_applied_kbps: clamped_start,
             last_decrease: None,
@@ -103,8 +125,71 @@ impl AbrController {
         }
     }
 
+    pub fn mode(&self) -> BitrateMode {
+        self.mode
+    }
+
+    pub fn config(&self) -> AbrConfig {
+        self.config
+    }
+
     pub fn current_kbps(&self) -> u32 {
         self.last_applied_kbps
+    }
+
+    fn clamp_target_to_bounds(&mut self) -> Option<u32> {
+        let clamped = self
+            .target_kbps
+            .clamp(self.config.min_kbps, self.config.max_kbps);
+        self.target_kbps = clamped;
+        if clamped != self.last_applied_kbps {
+            self.last_applied_kbps = clamped;
+            Some(clamped)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: BitrateMode) -> Option<u32> {
+        let prev = self.mode;
+        self.mode = mode;
+        if mode == BitrateMode::Fixed {
+            if prev != BitrateMode::Fixed {
+                self.target_kbps = self.last_applied_kbps;
+            }
+            return None;
+        }
+        if prev != BitrateMode::Abr {
+            for v in self.viewers.values_mut() {
+                v.stats_fresh = false;
+            }
+        }
+        self.clamp_target_to_bounds()
+    }
+
+    pub fn set_manual_bitrate(&mut self, kbps: u32) -> Option<u32> {
+        let clamped = kbps.max(MIN_MANUAL_BITRATE_KBPS);
+        self.mode = BitrateMode::Fixed;
+        self.target_kbps = clamped;
+        if clamped != self.last_applied_kbps {
+            self.last_applied_kbps = clamped;
+            Some(clamped)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_bounds(
+        &mut self,
+        min_kbps: u32,
+        max_kbps: u32,
+    ) -> Result<Option<u32>, AbrConfigError> {
+        let next_cfg = AbrConfig::new(min_kbps, max_kbps, self.config.start_kbps)?;
+        self.config = next_cfg;
+        if self.mode == BitrateMode::Abr {
+            return Ok(self.clamp_target_to_bounds());
+        }
+        Ok(None)
     }
 
     pub fn update_viewer(&mut self, viewer_id: u32, stats: ViewerNetStats, now: Instant) {
@@ -134,6 +219,12 @@ impl AbrController {
     pub fn step(&mut self, now: Instant) -> Option<u32> {
         self.viewers
             .retain(|_, v| now.saturating_duration_since(v.last_seen) <= VIEWER_STALE_TIMEOUT);
+        if self.mode == BitrateMode::Fixed {
+            for v in self.viewers.values_mut() {
+                v.stats_fresh = false;
+            }
+            return None;
+        }
         if self.viewers.is_empty() {
             return None;
         }
@@ -390,6 +481,107 @@ mod tests {
             t_clear,
         );
         assert_eq!(abr.step(t_clear), Some(1_900));
+    }
+
+    #[test]
+    fn fixed_mode_freezes_abr_and_bounds_clamp_on_return_to_abr() {
+        let mut abr = AbrController::new(AbrConfig::new(1_500, 10_000, 6_000).unwrap());
+        let t0 = Instant::now();
+
+        assert_eq!(abr.mode(), BitrateMode::Abr);
+        assert_eq!(abr.set_manual_bitrate(25_000), Some(25_000));
+        assert_eq!(abr.mode(), BitrateMode::Fixed);
+        assert_eq!(abr.current_kbps(), 25_000);
+        // Setting same manual bitrate is a no-op.
+        assert_eq!(abr.set_manual_bitrate(25_000), None);
+        // Heavy loss must NOT adjust bitrate while in Fixed mode.
+        abr.update_viewer(
+            1,
+            ViewerNetStats {
+                rtt_ms: Some(150),
+                loss_permille: 200,
+                jitter_ms: 20,
+            },
+            t0,
+        );
+        assert_eq!(abr.step(t0), None);
+        assert_eq!(abr.current_kbps(), 25_000);
+
+        // Updating bounds while in Fixed mode validates without overriding manual bitrate.
+        assert_eq!(abr.set_bounds(2_000, 8_000), Ok(None));
+        assert_eq!(abr.current_kbps(), 25_000);
+        assert_eq!(
+            abr.set_bounds(9_000, 8_000),
+            Err(AbrConfigError::MinGreaterThanMax {
+                min: 9_000,
+                max: 8_000
+            })
+        );
+
+        // Returning to ABR clamps active bitrate into [min, max] and clears stale Fixed-mode samples.
+        assert_eq!(abr.set_mode(BitrateMode::Abr), Some(8_000));
+        assert_eq!(abr.current_kbps(), 8_000);
+        assert_eq!(abr.step(t0 + Duration::from_millis(500)), None);
+        // Preserves original start_kbps when inside new bounds.
+        assert_eq!(abr.config().start_kbps, 6_000);
+        // Lowering max below current in ABR mode immediately clamps.
+        assert_eq!(abr.set_bounds(2_000, 5_000), Ok(Some(5_000)));
+        assert_eq!(abr.current_kbps(), 5_000);
+        // Raising min above current in ABR mode immediately clamps.
+        assert_eq!(abr.set_bounds(6_000, 9_000), Ok(Some(6_000)));
+        assert_eq!(abr.current_kbps(), 6_000);
+        // Zero min rejected.
+        assert_eq!(abr.set_bounds(0, 8_000), Err(AbrConfigError::ZeroMin));
+        // Manual bitrate floor enforced via MIN_MANUAL_BITRATE_KBPS.
+        assert_eq!(abr.set_manual_bitrate(0), Some(MIN_MANUAL_BITRATE_KBPS));
+        assert_eq!(abr.set_manual_bitrate(50), None);
+        assert_eq!(abr.current_kbps(), MIN_MANUAL_BITRATE_KBPS);
+        // Healthy sample in Fixed mode must NOT ramp immediately on return to ABR.
+        let t1 = t0 + Duration::from_secs(1);
+        abr.update_viewer(
+            1,
+            ViewerNetStats {
+                rtt_ms: Some(20),
+                loss_permille: 0,
+                jitter_ms: 1,
+            },
+            t1,
+        );
+        assert_eq!(abr.step(t1), None);
+        assert_eq!(abr.set_mode(BitrateMode::Abr), Some(6_000));
+        assert_eq!(abr.step(t1 + Duration::from_millis(100)), None);
+
+        // Sub-hysteresis Abr -> Fixed -> Abr roundtrip keeps last_applied_kbps stable.
+        let mut hyst = AbrController::new(AbrConfig::new(1_500, 10_000, 6_000).unwrap());
+        let th = Instant::now();
+        hyst.update_viewer(
+            1,
+            ViewerNetStats {
+                rtt_ms: Some(20),
+                loss_permille: 0,
+                jitter_ms: 1,
+            },
+            th,
+        );
+        hyst.last_applied_kbps = 6_000;
+        hyst.target_kbps = 6_100; // sub-hysteresis delta
+        assert_eq!(hyst.set_mode(BitrateMode::Fixed), None);
+        assert_eq!(hyst.set_mode(BitrateMode::Abr), None);
+        assert_eq!(hyst.current_kbps(), 6_000);
+
+        // BitrateMode serde roundtrip & display_name.
+        assert_eq!(BitrateMode::Abr.display_name(), "ABR (Auto)");
+        assert_eq!(BitrateMode::Fixed.display_name(), "Fixed");
+        let abr_bytes = postcard::to_allocvec(&BitrateMode::Abr).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<BitrateMode>(&abr_bytes).unwrap(),
+            BitrateMode::Abr
+        );
+        let fixed_bytes = postcard::to_allocvec(&BitrateMode::Fixed).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<BitrateMode>(&fixed_bytes).unwrap(),
+            BitrateMode::Fixed
+        );
     }
 
     #[test]

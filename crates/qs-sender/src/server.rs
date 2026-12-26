@@ -12,9 +12,10 @@ use iroh::{
     endpoint::{Connection, QuicTransportConfig, presets},
 };
 use qs_proto::{
-    ALPN, AbrConfig, AbrController, AudioConfig, ClientControl, CodecNegotiator, ConnectionPath,
-    MEDIA_HEADER_LEN, MediaKind, PliThrottler, ServerControl, SessionTicket, SessionToken,
-    VideoCodec, VideoConfig, ViewerNetStats, fragment_frame, read_control_msg, write_control_msg,
+    ALPN, AbrConfig, AbrConfigError, AbrController, AudioConfig, BitrateMode, ClientControl,
+    CodecAvailability, CodecNegotiator, ConnectionPath, MEDIA_HEADER_LEN, MediaKind, PliThrottler,
+    ServerControl, SessionTicket, SessionToken, VideoCodec, VideoConfig, ViewerNetStats,
+    codec_availability, fragment_frame, read_control_msg, write_control_msg,
 };
 use rand::RngCore;
 use tokio::sync::{Mutex, Semaphore, mpsc, watch};
@@ -30,6 +31,25 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct CodecState {
     pub codec: VideoCodec,
     pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitrateState {
+    pub kbps: u32,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecChangeOutcome {
+    Switched(CodecState),
+    AlreadyActive,
+    PinnedByForceCodec(VideoCodec),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackOutcome {
+    RolledBack(CodecState),
+    Superseded(CodecState),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,8 +84,38 @@ pub struct MediaFrame {
 
 pub struct HostSignals {
     pub codec_rx: watch::Receiver<CodecState>,
-    pub bitrate_rx: watch::Receiver<u32>,
+    pub bitrate_rx: watch::Receiver<BitrateState>,
     pub pli_rx: mpsc::Receiver<()>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    pub use_relays: bool,
+    pub preferred_codec: VideoCodec,
+    pub force_codec: Option<VideoCodec>,
+    pub host_supported_codecs: Vec<VideoCodec>,
+    pub abr_config: AbrConfig,
+    pub bitrate_mode: BitrateMode,
+    pub fixed_bitrate_kbps: u32,
+    pub active_audio: Option<AudioConfig>,
+    pub limits: ServerLimits,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        let abr_config = AbrConfig::default();
+        Self {
+            use_relays: true,
+            preferred_codec: VideoCodec::Av1,
+            force_codec: None,
+            host_supported_codecs: VideoCodec::ALL.to_vec(),
+            abr_config,
+            bitrate_mode: BitrateMode::Abr,
+            fixed_bitrate_kbps: abr_config.start_kbps,
+            active_audio: None,
+            limits: ServerLimits::default(),
+        }
+    }
 }
 
 struct ViewerHandle {
@@ -77,6 +127,12 @@ struct ViewerHandle {
     stats_tx: watch::Sender<Option<ServerControl>>,
     pong_tx: mpsc::Sender<ServerControl>,
     last_path: ConnectionPath,
+    rtt_ms: Option<u32>,
+    loss_permille: u16,
+    jitter_ms: u16,
+    recv_kbps: u32,
+    dropped_frames: u32,
+    decoded_fps: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,11 +140,22 @@ pub struct ViewerPathInfo {
     pub id: u32,
     pub name: Option<String>,
     pub path: ConnectionPath,
+    pub supported_video: Vec<VideoCodec>,
+    pub rtt_ms: Option<u32>,
+    pub loss_permille: u16,
+    pub jitter_ms: u16,
+    pub recv_kbps: u32,
+    pub dropped_frames: u32,
+    pub decoded_fps: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerStatusSnapshot {
     pub bitrate_kbps: u32,
+    pub bitrate_mode: BitrateMode,
+    pub abr_config: AbrConfig,
+    pub preferred_codec: VideoCodec,
+    pub host_supported_codecs: Vec<VideoCodec>,
     pub codec_state: CodecState,
     pub viewers: Vec<ViewerPathInfo>,
 }
@@ -108,7 +175,7 @@ struct ServerShared {
     limits: ServerLimits,
     handshake_permits: Arc<Semaphore>,
     codec_tx: watch::Sender<CodecState>,
-    bitrate_tx: watch::Sender<u32>,
+    bitrate_tx: watch::Sender<BitrateState>,
     pli_tx: mpsc::Sender<()>,
     state: Mutex<ServerState>,
 }
@@ -119,6 +186,7 @@ struct ServerState {
     negotiator: CodecNegotiator,
     active_codec: VideoCodec,
     codec_generation: u64,
+    bitrate_generation: u64,
     active_video: Option<VideoConfig>,
     active_audio: Option<AudioConfig>,
     abr: AbrController,
@@ -131,24 +199,70 @@ impl ServerState {
             .negotiate(self.viewers.values().map(|v| v.supported_video.as_slice()))
     }
 
+    fn current_codec_state(&self) -> CodecState {
+        CodecState {
+            codec: self.active_codec,
+            generation: self.codec_generation,
+        }
+    }
+
+    fn current_bitrate_state(&self) -> BitrateState {
+        BitrateState {
+            kbps: self.abr.current_kbps(),
+            generation: self.bitrate_generation,
+        }
+    }
+
+    /// Single monotonic transition publisher for `CodecState` so `st.codec_generation`
+    /// and `codec_tx` can never diverge.
+    fn transition_codec_state(
+        &mut self,
+        codec_tx: &watch::Sender<CodecState>,
+        next_codec: VideoCodec,
+    ) -> CodecState {
+        self.active_codec = next_codec;
+        self.codec_generation = self.codec_generation.wrapping_add(1);
+        self.active_video = None;
+        let st = self.current_codec_state();
+        let _ = codec_tx.send(st);
+        st
+    }
+
+    fn publish_bitrate(
+        &mut self,
+        bitrate_tx: &watch::Sender<BitrateState>,
+        kbps: u32,
+    ) -> BitrateState {
+        self.bitrate_generation = self.bitrate_generation.wrapping_add(1);
+        let st = BitrateState {
+            kbps,
+            generation: self.bitrate_generation,
+        };
+        let _ = bitrate_tx.send(st);
+        st
+    }
+
     fn apply_codec_if_changed(
         &mut self,
         codec_tx: &watch::Sender<CodecState>,
-    ) -> Option<CodecState> {
+    ) -> Option<(VideoCodec, CodecState)> {
         let desired = self.desired_codec();
         if desired != self.active_codec {
-            self.active_codec = desired;
-            self.codec_generation = self.codec_generation.wrapping_add(1);
-            self.active_video = None;
-            let st = CodecState {
-                codec: desired,
-                generation: self.codec_generation,
-            };
-            let _ = codec_tx.send(st);
-            Some(st)
+            let prev = self.active_codec;
+            let st = self.transition_codec_state(codec_tx, desired);
+            Some((prev, st))
         } else {
             None
         }
+    }
+
+    fn codec_availability_for(&self, codec: VideoCodec) -> CodecAvailability {
+        let host_has = self.negotiator.host_supported().contains(&codec);
+        codec_availability(
+            codec,
+            host_has,
+            self.viewers.values().map(|v| v.supported_video.as_slice()),
+        )
     }
 
     fn broadcast_video_config(&self, cfg: VideoConfig) {
@@ -274,16 +388,42 @@ impl BroadcastServer {
         active_audio: Option<AudioConfig>,
         limits: ServerLimits,
     ) -> Result<(Self, HostSignals)> {
-        let endpoint = bind_host_endpoint(use_relays).await?;
+        Self::start_with_options(ServerOptions {
+            use_relays,
+            preferred_codec,
+            force_codec,
+            host_supported_codecs: VideoCodec::ALL.to_vec(),
+            abr_config,
+            bitrate_mode: BitrateMode::Abr,
+            fixed_bitrate_kbps: abr_config.start_kbps,
+            active_audio,
+            limits,
+        })
+        .await
+    }
+
+    pub async fn start_with_options(opts: ServerOptions) -> Result<(Self, HostSignals)> {
+        let endpoint = bind_host_endpoint(opts.use_relays).await?;
         let session_token = generate_session_token();
         let ticket = SessionTicket::new(endpoint.addr(), session_token);
-        let initial_codec = force_codec.unwrap_or(preferred_codec);
+        let negotiator = CodecNegotiator::with_host_codecs(
+            opts.preferred_codec,
+            opts.force_codec,
+            opts.host_supported_codecs,
+        );
+        let initial_codec = negotiator.negotiate([] as [&[VideoCodec]; 0]);
         let initial_state = CodecState {
             codec: initial_codec,
             generation: 1,
         };
-        let abr = AbrController::new(abr_config);
-        let start_bitrate = abr.current_kbps();
+        let mut abr = AbrController::new(opts.abr_config);
+        if opts.bitrate_mode == BitrateMode::Fixed {
+            abr.set_manual_bitrate(opts.fixed_bitrate_kbps);
+        }
+        let start_bitrate = BitrateState {
+            kbps: abr.current_kbps(),
+            generation: 1,
+        };
 
         let (codec_tx, codec_rx) = watch::channel(initial_state);
         let (bitrate_tx, bitrate_rx) = watch::channel(start_bitrate);
@@ -292,19 +432,20 @@ impl BroadcastServer {
 
         let shared = Arc::new(ServerShared {
             session_token,
-            limits,
-            handshake_permits: Arc::new(Semaphore::new(limits.max_pending_handshakes.max(1))),
+            limits: opts.limits,
+            handshake_permits: Arc::new(Semaphore::new(opts.limits.max_pending_handshakes.max(1))),
             codec_tx,
             bitrate_tx,
             pli_tx,
             state: Mutex::new(ServerState {
                 next_viewer_id: 1,
                 viewers: HashMap::new(),
-                negotiator: CodecNegotiator::new(preferred_codec, force_codec),
+                negotiator,
                 active_codec: initial_codec,
                 codec_generation: 1,
+                bitrate_generation: 1,
                 active_video: None,
-                active_audio,
+                active_audio: opts.active_audio,
                 abr,
                 pli: PliThrottler::default(),
             }),
@@ -374,7 +515,7 @@ impl BroadcastServer {
                         let now = Instant::now();
                         let mut st = abr_shared.state.lock().await;
                         if let Some(kbps) = st.abr.step(now) {
-                            let _ = abr_shared.bitrate_tx.send(kbps);
+                            let _ = st.publish_bitrate(&abr_shared.bitrate_tx, kbps);
                         }
                         if !st.viewers.is_empty() {
                             for (&id, v) in st.viewers.iter_mut() {
@@ -498,30 +639,49 @@ impl BroadcastServer {
         }
     }
 
-    /// Restore the codec state for an already-running `VideoPipeline` without
-    /// bumping `codec_generation` (prevents permanent frame drops on no-restart rollback).
-    pub async fn restore_running_codec(&self, codec: VideoCodec, running_generation: u64) {
+    /// Restore the codec state for an already-running `VideoPipeline` using a
+    /// strictly monotonic generation bump, only if `expected_generation` is still
+    /// current (prevents both ABA generation rewinds and clobbering newer switches).
+    pub async fn restore_running_codec(
+        &self,
+        codec: VideoCodec,
+        expected_generation: u64,
+    ) -> Option<CodecState> {
         let mut st = self.shared.state.lock().await;
-        st.active_codec = codec;
-        st.codec_generation = running_generation;
-        let _ = self.shared.codec_tx.send(CodecState {
-            codec,
-            generation: running_generation,
-        });
+        if st.codec_generation != expected_generation {
+            return None;
+        }
+        Some(st.transition_codec_state(&self.shared.codec_tx, codec))
     }
 
     /// Force an active codec state transition with a new generation (for restarted encoders).
     pub async fn force_codec_state(&self, codec: VideoCodec) -> CodecState {
         let mut st = self.shared.state.lock().await;
-        st.active_codec = codec;
-        st.codec_generation = st.codec_generation.wrapping_add(1);
-        st.active_video = None;
-        let cs = CodecState {
-            codec,
-            generation: st.codec_generation,
-        };
-        let _ = self.shared.codec_tx.send(cs);
-        cs
+        st.transition_codec_state(&self.shared.codec_tx, codec)
+    }
+
+    /// Roll back codec state after a failed pipeline rebuild. If `revert_preferred`
+    /// is provided as `(failed_preferred, prev_preferred)` and `negotiator.preferred()`
+    /// still matches `failed_preferred`, restores `prev_preferred` even when a viewer
+    /// joined/left mid-rebuild (cannot disturb the stricter viewer's active codec and
+    /// prevents auto-upgrading to a broken encoder later). Only transitions
+    /// `active_codec`/`codec_generation` when `st.codec_generation == failed_gen`.
+    pub async fn rollback_codec_if_current(
+        &self,
+        failed_gen: u64,
+        revert_preferred: Option<(VideoCodec, VideoCodec)>,
+    ) -> RollbackOutcome {
+        let mut st = self.shared.state.lock().await;
+        if let Some((failed_pref, prev_pref)) = revert_preferred
+            && st.negotiator.preferred() == failed_pref
+        {
+            st.negotiator.set_preferred(prev_pref);
+        }
+        if st.codec_generation != failed_gen {
+            return RollbackOutcome::Superseded(st.current_codec_state());
+        }
+        let target = st.desired_codec();
+        RollbackOutcome::RolledBack(st.transition_codec_state(&self.shared.codec_tx, target))
     }
 
     /// Update the active audio configuration and notify all connected viewers.
@@ -531,6 +691,71 @@ impl BroadcastServer {
         for v in st.viewers.values() {
             let _ = v.audio_cfg_tx.send(cfg.clone());
         }
+    }
+
+    /// Update the preferred codec if host and every connected viewer support it.
+    /// Returns `Err(CodecAvailability)` when the codec is unavailable (grayed out).
+    pub async fn set_preferred_codec(
+        &self,
+        codec: VideoCodec,
+    ) -> Result<CodecChangeOutcome, CodecAvailability> {
+        let mut st = self.shared.state.lock().await;
+        if let Some(forced) = st.negotiator.force_codec() {
+            return Ok(CodecChangeOutcome::PinnedByForceCodec(forced));
+        }
+        let avail = st.codec_availability_for(codec);
+        if avail != CodecAvailability::Available {
+            return Err(avail);
+        }
+        st.negotiator.set_preferred(codec);
+        match st.apply_codec_if_changed(&self.shared.codec_tx) {
+            Some((_, next)) => Ok(CodecChangeOutcome::Switched(next)),
+            None => Ok(CodecChangeOutcome::AlreadyActive),
+        }
+    }
+
+    /// Switch between ABR (Auto) and Fixed (Manual) bitrate modes.
+    pub async fn set_bitrate_mode(&self, mode: BitrateMode) -> BitrateState {
+        let mut st = self.shared.state.lock().await;
+        if let Some(kbps) = st.abr.set_mode(mode) {
+            return st.publish_bitrate(&self.shared.bitrate_tx, kbps);
+        }
+        st.current_bitrate_state()
+    }
+
+    /// Pin a fixed manual video bitrate (also switches mode to `BitrateMode::Fixed`).
+    pub async fn set_fixed_bitrate(&self, kbps: u32) -> BitrateState {
+        let mut st = self.shared.state.lock().await;
+        if let Some(applied) = st.abr.set_manual_bitrate(kbps) {
+            return st.publish_bitrate(&self.shared.bitrate_tx, applied);
+        }
+        st.current_bitrate_state()
+    }
+
+    /// Update ABR min/max bounds and immediately clamp the active bitrate when in ABR mode.
+    pub async fn set_abr_bounds(
+        &self,
+        min_kbps: u32,
+        max_kbps: u32,
+    ) -> Result<BitrateState, AbrConfigError> {
+        let mut st = self.shared.state.lock().await;
+        if let Some(applied) = st.abr.set_bounds(min_kbps, max_kbps)? {
+            return Ok(st.publish_bitrate(&self.shared.bitrate_tx, applied));
+        }
+        Ok(st.current_bitrate_state())
+    }
+
+    /// Advance `codec_generation`, clear cached `VideoConfig`, and publish on `codec_tx`
+    /// for in-place pipeline rebuilds (so `codec_rx` never lags behind `st.codec_generation`).
+    pub async fn bump_video_generation(&self) -> CodecState {
+        let mut st = self.shared.state.lock().await;
+        let codec = st.active_codec;
+        st.transition_codec_state(&self.shared.codec_tx, codec)
+    }
+
+    /// Trigger an immediate keyframe request on the PLI signal channel.
+    pub fn trigger_keyframe(&self) {
+        let _ = self.shared.pli_tx.try_send(());
     }
 
     pub async fn status_summary(&self) -> (usize, u32, CodecState) {
@@ -554,11 +779,22 @@ impl BroadcastServer {
                 id,
                 name: v.name.clone(),
                 path: selected_connection_path(&v.conn),
+                supported_video: v.supported_video.clone(),
+                rtt_ms: v.rtt_ms,
+                loss_permille: v.loss_permille,
+                jitter_ms: v.jitter_ms,
+                recv_kbps: v.recv_kbps,
+                dropped_frames: v.dropped_frames,
+                decoded_fps: v.decoded_fps,
             })
             .collect();
         viewers.sort_by_key(|info| info.id);
         ServerStatusSnapshot {
             bitrate_kbps: st.abr.current_kbps(),
+            bitrate_mode: st.abr.mode(),
+            abr_config: st.abr.config(),
+            preferred_codec: st.negotiator.preferred(),
+            host_supported_codecs: st.negotiator.host_supported().to_vec(),
             codec_state: CodecState {
                 codec: st.active_codec,
                 generation: st.codec_generation,
@@ -605,11 +841,22 @@ async fn unregister_viewer(shared: &ServerShared, viewer_id: u32) {
             st.viewers.len()
         );
     }
-    if let Some(next) = st.apply_codec_if_changed(&shared.codec_tx) {
-        info!(
-            "Switching encoder codec to {:?} (gen {})",
-            next.codec, next.generation
-        );
+    if let Some((prev, next)) = st.apply_codec_if_changed(&shared.codec_tx) {
+        if next.codec == st.negotiator.preferred() {
+            info!(
+                "Auto-upgrading codec {} -> {} (all viewers now support preferred codec, gen {})",
+                prev.display_name(),
+                next.codec.display_name(),
+                next.generation
+            );
+        } else {
+            info!(
+                "Switching encoder codec {} -> {} (gen {})",
+                prev.display_name(),
+                next.codec.display_name(),
+                next.generation
+            );
+        }
     }
 }
 
@@ -683,10 +930,35 @@ async fn handle_viewer_connection(
                     stats_tx,
                     pong_tx,
                     last_path: initial_path.clone(),
+                    rtt_ms: None,
+                    loss_permille: 0,
+                    jitter_ms: 0,
+                    recv_kbps: 0,
+                    dropped_frames: 0,
+                    decoded_fps: 0,
                 },
             );
 
+            let vname = viewer_name.as_deref().unwrap_or("anonymous");
             let switched = st.apply_codec_if_changed(&shared.codec_tx);
+            if let Some((prev, next)) = switched {
+                if next.codec != st.negotiator.preferred() {
+                    info!(
+                        "Auto-downgrading codec {} -> {} (Viewer #{viewer_id} ({vname}) lacks {}, gen {})",
+                        prev.display_name(),
+                        next.codec.display_name(),
+                        prev.display_name(),
+                        next.generation
+                    );
+                } else {
+                    info!(
+                        "Switching codec {} -> {} (gen {})",
+                        prev.display_name(),
+                        next.codec.display_name(),
+                        next.generation
+                    );
+                }
+            }
             let trigger_pli = switched.is_none() && st.pli.should_trigger(Instant::now(), true);
             let viewer_count = u16::try_from(st.viewers.len()).unwrap_or(u16::MAX);
             let welcome = ServerControl::Welcome {
@@ -695,7 +967,6 @@ async fn handle_viewer_connection(
                 active_audio: st.active_audio.clone(),
                 viewer_count,
             };
-            let vname = viewer_name.as_deref().unwrap_or("anonymous");
             info!(
                 "Viewer #{viewer_id} ({vname}) joined ({viewer_count} total, codec {:?}, path {})",
                 st.active_codec,
@@ -772,9 +1043,20 @@ async fn handle_viewer_connection(
                         rtt_ms,
                         loss_permille,
                         jitter_ms,
-                        ..
+                        recv_kbps,
+                        dropped_frames,
+                        decoded_fps,
                     } => {
-                        shared.state.lock().await.abr.update_viewer(
+                        let mut st = shared.state.lock().await;
+                        if let Some(v) = st.viewers.get_mut(&viewer_id) {
+                            v.rtt_ms = rtt_ms;
+                            v.loss_permille = loss_permille;
+                            v.jitter_ms = jitter_ms;
+                            v.recv_kbps = recv_kbps;
+                            v.dropped_frames = dropped_frames;
+                            v.decoded_fps = decoded_fps;
+                        }
+                        st.abr.update_viewer(
                             viewer_id,
                             ViewerNetStats {
                                 rtt_ms,

@@ -10,11 +10,14 @@ pub const ALPN: &[u8] = b"quicstreamer/1";
 /// Protocol version encoded in tickets and validated on connection.
 pub const PROTOCOL_VERSION: u8 = 1;
 
-pub use abr::{AbrConfig, AbrConfigError, AbrController, PliThrottler, ViewerNetStats};
+pub use abr::{
+    AbrConfig, AbrConfigError, AbrController, BitrateMode, PliThrottler, ViewerNetStats,
+};
 pub use codec::{
-    AudioCodec, AudioConfig, CodecNegotiator, VideoCodec, VideoConfig, av1_codec_string_from_obu,
-    ensure_av1_sequence_header, extract_av1_sequence_header, find_av1_sequence_header,
-    h264_codec_string_from_annexb,
+    AudioCodec, AudioConfig, CodecAvailability, CodecNegotiator, VideoCodec, VideoConfig,
+    av1_codec_string_from_obu, codec_availability, ensure_av1_sequence_header,
+    extract_av1_sequence_header, find_av1_sequence_header, h264_codec_string_from_annexb,
+    h265_codec_string_from_annexb,
 };
 pub use control::{
     ClientControl, ControlValidationError, KeyframeReason, MAX_CONTROL_MSG_BYTES, ServerControl,

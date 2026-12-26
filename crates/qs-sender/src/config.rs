@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use qs_proto::{AbrConfig, VideoCodec};
+use qs_proto::{AbrConfig, BitrateMode, VideoCodec};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -15,6 +16,47 @@ pub const MIN_DIM: u32 = 128;
 pub const MAX_AV1_WIDTH: u32 = 8192;
 pub const MAX_AV1_HEIGHT: u32 = 4352;
 pub const MAX_H264_DIM: u32 = 4096;
+pub const MAX_QP: u32 = 255;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateControlMode {
+    #[default]
+    Cbr,
+    Vbr,
+    Cqp,
+    Qvbr,
+}
+
+impl RateControlMode {
+    pub const ALL: [RateControlMode; 4] = [Self::Cbr, Self::Vbr, Self::Cqp, Self::Qvbr];
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Cbr => "CBR",
+            Self::Vbr => "VBR",
+            Self::Cqp => "CQP",
+            Self::Qvbr => "QVBR",
+        }
+    }
+
+    pub const fn gst_nick(self) -> &'static str {
+        match self {
+            Self::Cbr => "cbr",
+            Self::Vbr => "vbr",
+            Self::Cqp => "cqp",
+            Self::Qvbr => "qvbr",
+        }
+    }
+
+    pub const fn uses_qp(self) -> bool {
+        matches!(self, Self::Cqp | Self::Qvbr)
+    }
+
+    pub const fn uses_bitrate(self) -> bool {
+        !matches!(self, Self::Cqp)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +123,12 @@ pub enum ConfigValidationError {
     InvalidMaxBitrate(u32),
     #[error("min_bitrate_kbps ({min}) exceeds max_bitrate_kbps ({max})")]
     BitrateRangeInverted { min: u32, max: u32 },
+    #[error(
+        "fixed_bitrate_kbps ({0}) must be in {MIN_VIDEO_BITRATE_KBPS}..={MAX_VIDEO_BITRATE_KBPS}"
+    )]
+    InvalidFixedBitrate(u32),
+    #[error("qp ({0}) must be in 0..={MAX_QP}")]
+    InvalidQp(u32),
     #[error("audio_bitrate_bps ({0}) must be in {MIN_AUDIO_BITRATE_BPS}..={MAX_AUDIO_BITRATE_BPS}")]
     InvalidAudioBitrate(u32),
     #[error("opus_frame_ms ({0}) must be one of 5, 10, 20, 40, 60")]
@@ -96,9 +144,15 @@ pub struct HostConfig {
     pub max_width: u32,
     pub max_height: u32,
     pub fps: u32,
+    pub bitrate_mode: BitrateMode,
+    pub fixed_bitrate_kbps: u32,
     pub start_bitrate_kbps: u32,
     pub min_bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
+    pub encoder_overrides: BTreeMap<String, String>,
+    pub rate_control: RateControlMode,
+    pub qp: Option<u32>,
+    pub speed_preset: Option<u32>,
     pub audio_mode: AudioMode,
     pub audio_target: Option<String>,
     pub audio_targets: Vec<String>,
@@ -114,9 +168,15 @@ impl Default for HostConfig {
             max_width: 1920,
             max_height: 1080,
             fps: 60,
+            bitrate_mode: BitrateMode::Abr,
+            fixed_bitrate_kbps: 6_000,
             start_bitrate_kbps: 6_000,
             min_bitrate_kbps: 1_500,
             max_bitrate_kbps: 14_000,
+            encoder_overrides: BTreeMap::new(),
+            rate_control: RateControlMode::Cbr,
+            qp: None,
+            speed_preset: None,
             audio_mode: AudioMode::Prompt,
             audio_target: None,
             audio_targets: Vec::new(),
@@ -133,7 +193,13 @@ pub struct ValidatedHostConfig {
     pub max_width: u32,
     pub max_height: u32,
     pub fps: u32,
+    pub bitrate_mode: BitrateMode,
+    pub fixed_bitrate_kbps: u32,
     pub abr: AbrConfig,
+    pub encoder_overrides: BTreeMap<String, String>,
+    pub rate_control: RateControlMode,
+    pub qp: Option<u32>,
+    pub speed_preset: Option<u32>,
     pub audio_mode: AudioMode,
     pub audio_target: Option<String>,
     pub audio_targets: Vec<String>,
@@ -172,6 +238,16 @@ impl HostConfig {
                 min: self.min_bitrate_kbps,
                 max: self.max_bitrate_kbps,
             });
+        }
+        if !(MIN_VIDEO_BITRATE_KBPS..=MAX_VIDEO_BITRATE_KBPS).contains(&self.fixed_bitrate_kbps) {
+            return Err(ConfigValidationError::InvalidFixedBitrate(
+                self.fixed_bitrate_kbps,
+            ));
+        }
+        if let Some(qp) = self.qp
+            && qp > MAX_QP
+        {
+            return Err(ConfigValidationError::InvalidQp(qp));
         }
         if !(MIN_AUDIO_BITRATE_BPS..=MAX_AUDIO_BITRATE_BPS).contains(&self.audio_bitrate_bps) {
             return Err(ConfigValidationError::InvalidAudioBitrate(
@@ -213,7 +289,13 @@ impl HostConfig {
             max_width: self.max_width,
             max_height: self.max_height,
             fps: self.fps,
+            bitrate_mode: self.bitrate_mode,
+            fixed_bitrate_kbps: self.fixed_bitrate_kbps,
             abr,
+            encoder_overrides: self.encoder_overrides.clone(),
+            rate_control: self.rate_control,
+            qp: self.qp,
+            speed_preset: self.speed_preset,
             audio_mode: self.audio_mode,
             audio_target,
             audio_targets,
@@ -308,14 +390,22 @@ mod tests {
 
     #[test]
     fn config_toml_roundtrip_and_atomic_token_update() {
+        let mut encoder_overrides = BTreeMap::new();
+        encoder_overrides.insert("h264".into(), "vah264enc".into());
         let mut cfg = HostConfig {
             codec: VideoCodec::H264,
             max_width: 2560,
             max_height: 1440,
             fps: 60,
+            bitrate_mode: BitrateMode::Fixed,
+            fixed_bitrate_kbps: 12_000,
             start_bitrate_kbps: 8000,
             min_bitrate_kbps: 2000,
             max_bitrate_kbps: 18000,
+            encoder_overrides,
+            rate_control: RateControlMode::Vbr,
+            qp: Some(24),
+            speed_preset: Some(5),
             audio_mode: AudioMode::Target,
             audio_target: Some("easyeffects_sink".into()),
             audio_targets: vec!["easyeffects_sink".into()],
@@ -402,10 +492,30 @@ mod tests {
             c.audio_target = Some("   ".into());
             assert!(c.validate().is_err());
         }
-        // Legacy configs with `exclude_apps` or `single_app` deserialize cleanly to `Prompt`.
+        // Legacy configs with `exclude_apps` or `single_app` deserialize cleanly to `Prompt`,
+        // and omit new bitrate/encoder fields cleanly using defaults.
         let legacy: HostConfig = toml::from_str("audio_mode = \"exclude_apps\"\n").unwrap();
         assert_eq!(legacy.audio_mode, AudioMode::Prompt);
+        assert_eq!(legacy.bitrate_mode, BitrateMode::Abr);
+        assert_eq!(legacy.rate_control, RateControlMode::Cbr);
+        assert!(legacy.encoder_overrides.is_empty());
+        assert_eq!(legacy.qp, None);
+        assert_eq!(legacy.speed_preset, None);
         let legacy_single: HostConfig = toml::from_str("audio_mode = \"single_app\"\n").unwrap();
         assert_eq!(legacy_single.audio_mode, AudioMode::Prompt);
+        let fixed_cfg: HostConfig = toml::from_str("bitrate_mode = \"fixed\"\n").unwrap();
+        assert_eq!(fixed_cfg.bitrate_mode, BitrateMode::Fixed);
+        let abr_cfg: HostConfig = toml::from_str("bitrate_mode = \"abr\"\n").unwrap();
+        assert_eq!(abr_cfg.bitrate_mode, BitrateMode::Abr);
+        {
+            let mut c = d.clone();
+            c.fixed_bitrate_kbps = 50;
+            assert!(c.validate().is_err());
+        }
+        {
+            let mut c = d.clone();
+            c.qp = Some(256);
+            assert!(c.validate().is_err());
+        }
     }
 }

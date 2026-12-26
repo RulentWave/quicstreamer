@@ -228,7 +228,7 @@ test("player.js attachAudioGraph commits atomically only after full connect", ()
   assert.equal(destConnected, okCtx.destination);
 });
 
-async function flushMicrotasks(n = 12) {
+async function flushMicrotasks(n = 64) {
   for (let i = 0; i < n; i++) {
     await Promise.resolve();
   }
@@ -238,6 +238,7 @@ function createPlayerBrowserHarness({
   onAudioConfigure,
   onAddModule,
   onAudioDecoderCreated,
+  onVideoIsConfigSupported,
   initialAudioCtxState = "running",
 }) {
   const code = fs.readFileSync(path.join(uiDir, "player.js"), "utf8");
@@ -279,6 +280,7 @@ function createPlayerBrowserHarness({
   const timers = new Map();
   const audioCtxCreated = [];
   const audioConfigureCalls = [];
+  const sentMessages = [];
 
   class FakeWebSocket {
     static OPEN = 1;
@@ -289,7 +291,9 @@ function createPlayerBrowserHarness({
       this.onclose = null;
       wsInstance = this;
     }
-    send() {}
+    send(msg) {
+      sentMessages.push(msg);
+    }
   }
 
   class FakeAudioContext {
@@ -340,14 +344,19 @@ function createPlayerBrowserHarness({
   }
 
   class FakeVideoDecoder {
-    static async isConfigSupported() {
+    static async isConfigSupported(cfg) {
+      if (onVideoIsConfigSupported) return onVideoIsConfigSupported(cfg);
       return { supported: true };
     }
     constructor() {
       this.state = "unconfigured";
     }
-    configure() {}
-    close() {}
+    configure() {
+      this.state = "configured";
+    }
+    close() {
+      this.state = "closed";
+    }
   }
 
   const ctx = vm.createContext({
@@ -413,6 +422,7 @@ function createPlayerBrowserHarness({
     getEl,
     audioCtxCreated,
     audioConfigureCalls,
+    sentMessages,
     timers,
     makeAudioPacket,
     fireRetryTimers,
@@ -641,6 +651,57 @@ test("ensureAudioPipeline replays re-enable arriving while cancelled init promis
 
   assert.equal(h.audioConfigureCalls.length, 1);
   assert.equal(h.audioConfigureCalls[0].sampleRate, 44100);
+});
+
+test("ensureAudioPipeline replays queued new-key audio_config when in-flight old-key init enters failed", async () => {
+  let addCalls = 0;
+  let rejectSixth = null;
+  const h = createPlayerBrowserHarness({
+    onAddModule: async () => {
+      addCalls += 1;
+      if (addCalls <= 5) {
+        throw new Error(`boom ${addCalls}`);
+      }
+      if (addCalls === 6) {
+        return new Promise((_resolve, reject) => {
+          rejectSixth = reject;
+        });
+      }
+      return undefined;
+    },
+  });
+  await flushMicrotasks();
+
+  // Exhaust 5 failures on 48000:2 so attempt 6 enters "failed".
+  await h.sendAudioConfig(48000, 2, true);
+  assert.equal(addCalls, 1);
+  for (let i = 2; i <= 5; i++) {
+    await h.fireRetryTimers();
+    assert.equal(addCalls, i);
+  }
+  // Fire attempt 6 so it suspends inside addModule for 48000:2.
+  await h.fireRetryTimers();
+  assert.equal(addCalls, 6);
+  assert.equal(typeof rejectSixth, "function");
+
+  // Deliver a new key (44100:2) while attempt 6 for 48000:2 is still in flight.
+  h.getWs().onmessage({
+    data: JSON.stringify({
+      type: "audio_config",
+      enabled: true,
+      sample_rate: 44100,
+      channels: 2,
+      frame_ms: 20,
+    }),
+  });
+  rejectSixth(new Error("boom 6"));
+  await flushMicrotasks();
+
+  // The queued 44100:2 config must replay immediately instead of staying stuck in "failed".
+  assert.equal(addCalls, 7);
+  assert.equal(h.audioConfigureCalls.length, 1);
+  assert.equal(h.audioConfigureCalls[0].sampleRate, 44100);
+  assert.equal(h.getEl("audio-unlock-banner").classList.contains("error"), false);
 });
 
 test("player.js consumeAudioData tries f32-planar first and falls back to native s16/s16-planar/f32", () => {
@@ -1108,4 +1169,126 @@ test("player.js dismissing error banner while AudioContext is suspended keeps ba
   banner.click();
   assert.equal(banner.classList.contains("hidden"), true);
   assert.equal(banner.classList.contains("error"), false);
+});
+
+test("player.js builds HEVC hev1/hvc1 fallback probe candidates", () => {
+  const { alternateHevcCodecString, buildVideoProbeCandidates } = loadPlayerHelpers();
+  assert.equal(alternateHevcCodecString("hev1.1.6.L120.90"), "hvc1.1.6.L120.90");
+  assert.equal(alternateHevcCodecString("hvc1.2.4.H150.B0"), "hev1.2.4.H150.B0");
+  assert.equal(alternateHevcCodecString("av01.0.08M.08"), null);
+
+  const hevcCands = buildVideoProbeCandidates("hev1.1.6.L120.90");
+  assert.equal(hevcCands.length, 4);
+  assert.equal(hevcCands[0].codec, "hev1.1.6.L120.90");
+  assert.equal(hevcCands[0].hardwareAcceleration, "prefer-hardware");
+  assert.equal(hevcCands[1].hardwareAcceleration, "no-preference");
+  assert.equal(hevcCands[2].codec, "hvc1.1.6.L120.90");
+  assert.equal(hevcCands[3].codec, "hvc1.1.6.L120.90");
+
+  const av1Cands = buildVideoProbeCandidates("av01.0.08M.08");
+  assert.equal(av1Cands.length, 2);
+});
+
+test("player.js isolates rejecting hev1 probe and keeps #st-res format consistent across stats", async () => {
+  const h = createPlayerBrowserHarness({
+    onVideoIsConfigSupported: async (cfg) => {
+      if (cfg.codec.startsWith("hev1.")) {
+        throw new Error("hev1 unsupported throw");
+      }
+      if (cfg.codec.startsWith("hvc1.")) {
+        return { supported: true };
+      }
+      return { supported: cfg.codec.startsWith("avc1.42") };
+    },
+  });
+  await flushMicrotasks();
+  assert.ok(h.getWs(), "WebSocket should connect after capability probe");
+
+  h.getEl("ticket-input").value = "qst1_test";
+  h.getEl("connect-btn").click();
+  await flushMicrotasks();
+  const connectMsg = h.sentMessages
+    .map((m) => {
+      try {
+        return JSON.parse(m);
+      } catch (_) {
+        return null;
+      }
+    })
+    .find((m) => m && m.type === "connect");
+  assert.ok(connectMsg, "should send connect message");
+  assert.deepEqual(connectMsg.supported_video, ["h265", "h264"]);
+
+  // Send video_config (falls through rejecting hev1 -> hvc1), then stats; #st-res keeps `@ fps`.
+  h.getWs().onmessage({
+    data: JSON.stringify({
+      type: "video_config",
+      codec: "H.265",
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      codec_string: "hev1.1.6.L120.90",
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(h.getEl("st-codec").textContent, "H.265");
+  assert.equal(h.getEl("st-res").textContent, "1920x1080 @ 60");
+
+  h.getWs().onmessage({
+    data: JSON.stringify({
+      type: "stats",
+      rtt_ms: 10,
+      loss_pct: 0,
+      jitter_ms: 1,
+      recv_kbps: 4000,
+      host_bitrate_kbps: 4000,
+      dropped_frames: 0,
+      viewer_count: 1,
+      active_codec: "H.265",
+      decoded_fps: 60,
+      path_kind: "direct",
+      path_label: "Direct",
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(h.getEl("st-res").textContent, "1920x1080 @ 60");
+
+  // Disconnecting resets #st-res and #st-codec; pre-video_config stats with null active_codec stay clean.
+  h.getWs().onmessage({
+    data: JSON.stringify({ type: "status", state: "disconnected", message: "bye" }),
+  });
+  await flushMicrotasks();
+  assert.equal(h.getEl("st-res").textContent, "—");
+  assert.equal(h.getEl("st-codec").textContent, "—");
+
+  h.getWs().onmessage({
+    data: JSON.stringify({
+      type: "stats",
+      rtt_ms: 10,
+      loss_pct: 0,
+      jitter_ms: 1,
+      recv_kbps: 5000,
+      host_bitrate_kbps: 5000,
+      viewer_count: 1,
+      dropped_frames: 0,
+      active_codec: null,
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(h.getEl("st-res").textContent, "—");
+  assert.equal(h.getEl("st-codec").textContent, "—");
+
+  // Same codec_string with new resolution/fps updates HUD in place.
+  h.getWs().onmessage({
+    data: JSON.stringify({
+      type: "video_config",
+      codec: "H.265",
+      width: 2560,
+      height: 1440,
+      fps: 120,
+      codec_string: "hev1.1.6.L120.90",
+    }),
+  });
+  await flushMicrotasks();
+  assert.equal(h.getEl("st-res").textContent, "2560x1440 @ 120");
 });

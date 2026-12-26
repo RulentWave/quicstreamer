@@ -5,13 +5,20 @@ use serde::{Deserialize, Serialize};
 pub enum VideoCodec {
     Av1 = 1,
     H264 = 2,
+    H265 = 3,
+    Vp9 = 4,
 }
 
 impl VideoCodec {
+    /// All supported video codecs in negotiation priority order.
+    pub const ALL: [VideoCodec; 4] = [Self::Av1, Self::H265, Self::H264, Self::Vp9];
+
     pub fn from_id(id: u8) -> Option<Self> {
         match id {
             1 => Some(Self::Av1),
             2 => Some(Self::H264),
+            3 => Some(Self::H265),
+            4 => Some(Self::Vp9),
             _ => None,
         }
     }
@@ -24,6 +31,8 @@ impl VideoCodec {
         match self {
             Self::Av1 => "av01.0.08M.08",
             Self::H264 => "avc1.640028",
+            Self::H265 => "hev1.1.6.L120.90",
+            Self::Vp9 => "vp09.00.41.08",
         }
     }
 
@@ -31,6 +40,17 @@ impl VideoCodec {
         match self {
             Self::Av1 => "AV1",
             Self::H264 => "H.264",
+            Self::H265 => "H.265",
+            Self::Vp9 => "VP9",
+        }
+    }
+
+    pub fn config_key(self) -> &'static str {
+        match self {
+            Self::Av1 => "av1",
+            Self::H264 => "h264",
+            Self::H265 => "h265",
+            Self::Vp9 => "vp9",
         }
     }
 }
@@ -82,20 +102,87 @@ impl Default for AudioConfig {
     }
 }
 
-/// Multi-viewer codec negotiator that keeps AV1 when every connected viewer
-/// supports it and downgrades to H.264 if any viewer lacks AV1 support.
+/// Whether a codec can currently be selected given host encoder availability
+/// and connected viewers' declared decoder capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecAvailability {
+    Available,
+    NoHostEncoder,
+    ViewerUnsupported { supported: usize, total: usize },
+}
+
+pub fn codec_availability<'a, I>(
+    codec: VideoCodec,
+    host_has_encoder: bool,
+    viewer_caps: I,
+) -> CodecAvailability
+where
+    I: IntoIterator<Item = &'a [VideoCodec]>,
+{
+    if !host_has_encoder {
+        return CodecAvailability::NoHostEncoder;
+    }
+    let mut total = 0usize;
+    let mut supported = 0usize;
+    for caps in viewer_caps {
+        total += 1;
+        if caps.contains(&codec) {
+            supported += 1;
+        }
+    }
+    if supported < total {
+        CodecAvailability::ViewerUnsupported { supported, total }
+    } else {
+        CodecAvailability::Available
+    }
+}
+
+/// Multi-viewer codec negotiator that keeps the preferred codec whenever the host
+/// and every connected viewer support it, auto-downgrading to the highest-priority
+/// common codec (`AV1 > H.265 > H.264 > VP9`) when an incompatible viewer joins and
+/// automatically upgrading back once all remaining viewers support the preferred codec.
 #[derive(Debug, Clone)]
 pub struct CodecNegotiator {
     preferred: VideoCodec,
     force_codec: Option<VideoCodec>,
+    host_supported: Vec<VideoCodec>,
 }
 
 impl CodecNegotiator {
     pub fn new(preferred: VideoCodec, force_codec: Option<VideoCodec>) -> Self {
+        Self::with_host_codecs(preferred, force_codec, VideoCodec::ALL.to_vec())
+    }
+
+    pub fn with_host_codecs(
+        preferred: VideoCodec,
+        force_codec: Option<VideoCodec>,
+        host_supported: Vec<VideoCodec>,
+    ) -> Self {
         Self {
             preferred,
             force_codec,
+            host_supported,
         }
+    }
+
+    pub fn preferred(&self) -> VideoCodec {
+        self.preferred
+    }
+
+    pub fn set_preferred(&mut self, codec: VideoCodec) {
+        self.preferred = codec;
+    }
+
+    pub fn host_supported(&self) -> &[VideoCodec] {
+        &self.host_supported
+    }
+
+    pub fn set_host_supported(&mut self, codecs: Vec<VideoCodec>) {
+        self.host_supported = codecs;
+    }
+
+    pub fn force_codec(&self) -> Option<VideoCodec> {
+        self.force_codec
     }
 
     pub fn negotiate<'a, I>(&self, viewer_caps: I) -> VideoCodec
@@ -105,69 +192,168 @@ impl CodecNegotiator {
         if let Some(forced) = self.force_codec {
             return forced;
         }
-        let mut any = false;
-        let mut all_av1 = true;
-        let mut all_h264 = true;
-        for caps in viewer_caps {
-            any = true;
-            if !caps.contains(&VideoCodec::Av1) {
-                all_av1 = false;
-            }
-            if !caps.contains(&VideoCodec::H264) {
-                all_h264 = false;
-            }
-        }
-        if !any {
+        let all_viewers: Vec<&'a [VideoCodec]> = viewer_caps.into_iter().collect();
+        let is_eligible = |codec: VideoCodec| -> bool {
+            self.host_supported.contains(&codec)
+                && all_viewers.iter().all(|caps| caps.contains(&codec))
+        };
+
+        if is_eligible(self.preferred) {
             return self.preferred;
         }
-        if self.preferred == VideoCodec::Av1 && all_av1 {
-            VideoCodec::Av1
-        } else if all_h264 {
-            VideoCodec::H264
-        } else if all_av1 {
-            VideoCodec::Av1
-        } else {
+        if let Some(common) = VideoCodec::ALL.into_iter().find(|&c| is_eligible(c)) {
+            return common;
+        }
+        if self.host_supported.contains(&self.preferred) {
             self.preferred
+        } else {
+            VideoCodec::ALL
+                .into_iter()
+                .find(|c| self.host_supported.contains(c))
+                .unwrap_or(self.preferred)
         }
     }
 }
 
-/// Extract a WebCodecs `avc1.PPCCLL` codec string from an H.264 Annex-B access unit.
-pub fn h264_codec_string_from_annexb(au: &[u8]) -> Option<String> {
-    let mut i = 0;
-    while i + 3 < au.len() {
-        let (sc_len, nal_start) = if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
-            (3, i + 3)
-        } else if i + 4 < au.len()
+/// Locate the next Annex-B NAL unit slice starting at or after `from`, returning
+/// `(nal_slice, next_search_pos)`.
+fn next_annexb_nal(au: &[u8], from: usize) -> Option<(&[u8], usize)> {
+    let mut i = from;
+    while i + 3 <= au.len() {
+        let nal_start = if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
+            i + 3
+        } else if i + 4 <= au.len()
             && au[i] == 0
             && au[i + 1] == 0
             && au[i + 2] == 0
             && au[i + 3] == 1
         {
-            (4, i + 4)
+            i + 4
         } else {
             i += 1;
             continue;
         };
+        if nal_start >= au.len() {
+            return None;
+        }
+        let nal_end = find_next_start_code(au, nal_start).unwrap_or(au.len());
+        if nal_end == nal_start {
+            // Skip empty NALs from back-to-back Annex-B start codes so callers never see `&[]`.
+            i = nal_end;
+            continue;
+        }
+        return Some((&au[nal_start..nal_end], nal_end));
+    }
+    None
+}
 
-        if nal_start < au.len() {
-            let nal_hdr = au[nal_start];
+/// Extract a WebCodecs `avc1.PPCCLL` codec string from an H.264 Annex-B access unit.
+pub fn h264_codec_string_from_annexb(au: &[u8]) -> Option<String> {
+    let mut pos = 0;
+    while let Some((nal, next_pos)) = next_annexb_nal(au, pos) {
+        if let &[nal_hdr, b1, b2, b3, ..] = nal {
             let forbidden_zero = (nal_hdr & 0x80) != 0;
             let nal_type = nal_hdr & 0x1F;
             if !forbidden_zero && nal_type == 7 {
-                // Find the end of this NAL unit before reading SPS header bytes.
-                let nal_end = find_next_start_code(au, nal_start + 1).unwrap_or(au.len());
-                if nal_end >= nal_start + 4 {
+                return Some(format!("avc1.{b1:02x}{b2:02x}{b3:02x}"));
+            }
+        }
+        pos = next_pos;
+    }
+    None
+}
+
+/// Strip H.265 emulation prevention bytes (`00 00 03 X` -> `00 00 X`) up to `N`
+/// RBSP bytes without allocating. Rejects illegal `00 00 03 X` where `X > 0x03`
+/// per ISO/IEC 23008-2 §7.4.1, and returns `None` if fewer than `N` RBSP bytes exist.
+fn strip_epb_prefix<const N: usize>(raw: &[u8]) -> Option<[u8; N]> {
+    let mut out = [0u8; N];
+    let mut written = 0usize;
+    let mut zeros = 0usize;
+    let mut pending_epb = false;
+    for &b in raw {
+        if pending_epb {
+            if b > 0x03 {
+                return None;
+            }
+            pending_epb = false;
+            out[written] = b;
+            written += 1;
+            if written == N {
+                return Some(out);
+            }
+            zeros = if b == 0 { 1 } else { 0 };
+            continue;
+        }
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            pending_epb = true;
+            continue;
+        }
+        out[written] = b;
+        written += 1;
+        if written == N {
+            return Some(out);
+        }
+        if b == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    None
+}
+
+/// Extract a WebCodecs `hev1.<space><profile>.<compat>.<tier><level>.<constraints>`
+/// codec string from an H.265/HEVC Annex-B access unit (ISO/IEC 14496-15 §E.3).
+pub fn h265_codec_string_from_annexb(au: &[u8]) -> Option<String> {
+    let mut pos = 0;
+    while let Some((nal, next_pos)) = next_annexb_nal(au, pos) {
+        if nal.len() >= 2 {
+            let nal_hdr0 = nal[0];
+            let nal_hdr1 = nal[1];
+            let forbidden_zero = (nal_hdr0 & 0x80) != 0;
+            let nal_type = (nal_hdr0 >> 1) & 0x3F;
+            let nuh_layer_id = ((nal_hdr0 & 0x01) << 5) | (nal_hdr1 >> 3);
+            let temporal_id_plus1 = nal_hdr1 & 0x07;
+            if !forbidden_zero
+                && nal_type == 33
+                && nuh_layer_id == 0
+                && temporal_id_plus1 != 0
+                && let Some(rbsp) = strip_epb_prefix::<13>(&nal[2..])
+            {
+                let max_sub_layers_minus1 = (rbsp[0] >> 1) & 0x07;
+                if max_sub_layers_minus1 <= 6 {
+                    let ptl = &rbsp[1..13];
+                    let space = match (ptl[0] >> 6) & 0x03 {
+                        1 => "A",
+                        2 => "B",
+                        3 => "C",
+                        _ => "",
+                    };
+                    let tier = if (ptl[0] & 0x20) != 0 { 'H' } else { 'L' };
+                    let profile_idc = ptl[0] & 0x1F;
+                    let compat =
+                        u32::from_be_bytes([ptl[1], ptl[2], ptl[3], ptl[4]]).reverse_bits();
+                    let mut last_nonzero = 0usize;
+                    for (idx, &cb) in ptl[5..11].iter().enumerate() {
+                        if cb != 0 {
+                            last_nonzero = idx;
+                        }
+                    }
+                    let constraints = ptl[5..=5 + last_nonzero]
+                        .iter()
+                        .map(|b| format!("{b:X}"))
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    let level_idc = ptl[11];
                     return Some(format!(
-                        "avc1.{:02x}{:02x}{:02x}",
-                        au[nal_start + 1],
-                        au[nal_start + 2],
-                        au[nal_start + 3]
+                        "hev1.{space}{profile_idc}.{compat:X}.{tier}{level_idc}.{constraints}"
                     ));
                 }
             }
         }
-        i += sc_len;
+        pos = next_pos;
     }
     None
 }
@@ -523,6 +709,270 @@ mod tests {
             0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x00, 0x00, 0x01, 0x68, 0xEE,
         ];
         assert_eq!(h264_codec_string_from_annexb(&trunc), None);
+
+        // Back-to-back start codes (3+3, 4+3, 3+4), standalone and before a valid SPS, must never panic.
+        for empty in [
+            &[0x00, 0x00, 0x01, 0x00, 0x00, 0x01][..],
+            &[0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01][..],
+            &[0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01][..],
+        ] {
+            assert_eq!(h264_codec_string_from_annexb(empty), None);
+            assert_eq!(h265_codec_string_from_annexb(empty), None);
+            let mut with_sps = empty.to_vec();
+            with_sps.extend_from_slice(&[0x67, 0x64, 0x00, 0x28, 0xAC]);
+            assert_eq!(
+                h264_codec_string_from_annexb(&with_sps).as_deref(),
+                Some("avc1.640028")
+            );
+            let mut with_hevc = empty.to_vec();
+            with_hevc.extend_from_slice(&[
+                0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+                0x00, 0x03, 0x00, 0x78,
+            ]);
+            assert_eq!(
+                h265_codec_string_from_annexb(&with_hevc).as_deref(),
+                Some("hev1.1.6.L120.90")
+            );
+        }
+    }
+
+    #[test]
+    fn parses_h265_sps_and_rejects_bad_or_truncated_nals() {
+        // HEVC Main profile (profile_idc=1), compat=0x60000000 (reversed=0x6),
+        // tier=L (0), level=120 (0x78), constraint=[0x90, 0, 0, 0, 0, 0].
+        let sps_main = [
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, // SPS NAL header (type 33, tid+1 = 1)
+            0x01, // vps_id=0, max_sub_layers_minus1=0, nesting=1
+            0x01, // space=0, tier=L, profile_idc=1
+            0x60, 0x00, 0x00, 0x00, // compat flags
+            0x90, 0x00, 0x00, 0x00, 0x00, 0x00, // constraint bytes
+            0x78, // level_idc = 120
+        ];
+        assert_eq!(
+            h265_codec_string_from_annexb(&sps_main).as_deref(),
+            Some("hev1.1.6.L120.90")
+        );
+
+        // Main 10 profile (profile_idc=2), High tier (0x20), with emulation prevention 00 00 03.
+        let sps_main10_epb = [
+            0x00, 0x00, 0x01, 0x42, 0x01, // 3-byte start code
+            0x01, 0x22, // space=0, tier=H, profile_idc=2
+            0x20, 0x00, 0x00, 0x03, 0x00, // compat = 0x20000000 (reversed=0x4) with EPB
+            0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, // 6 constraint bytes with EPBs
+            0x96, // level_idc = 150
+        ];
+        assert_eq!(
+            h265_codec_string_from_annexb(&sps_main10_epb).as_deref(),
+            Some("hev1.2.4.H150.B0")
+        );
+
+        // Invalid forbidden_zero_bit or temporal_id_plus1=0 or truncated payload must return None.
+        let bad_fzb = [
+            0x00, 0x00, 0x00, 0x01, 0xC2, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x78,
+        ];
+        assert_eq!(h265_codec_string_from_annexb(&bad_fzb), None);
+        let bad_tid = [
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x00, 0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x78,
+        ];
+        assert_eq!(h265_codec_string_from_annexb(&bad_tid), None);
+        let trunc = [0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60];
+        assert_eq!(h265_codec_string_from_annexb(&trunc), None);
+
+        // Truncated SPS immediately followed by another start code must return None.
+        let trunc_next_nal = [
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x01, 0x44, 0x01,
+        ];
+        assert_eq!(h265_codec_string_from_annexb(&trunc_next_nal), None);
+
+        // Reserved sps_max_sub_layers_minus1 == 7 (bits 3..1 = 0b111 -> 0x0E) must be rejected.
+        let bad_sublayers = [
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x0F, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x78,
+        ];
+        assert_eq!(h265_codec_string_from_annexb(&bad_sublayers), None);
+
+        // Illegal EPB sequence `00 00 03 04` must be rejected.
+        let bad_epb = [
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x04, 0x90,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x78,
+        ];
+        assert_eq!(h265_codec_string_from_annexb(&bad_epb), None);
+
+        // Dangling `00 00 03` truncating byte 12 must be rejected.
+        let dangling_epb = [
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x03,
+        ];
+        assert_eq!(h265_codec_string_from_annexb(&dangling_epb), None);
+
+        // Literal `00 00 03 03` is valid per H.265 §7.4.1.
+        let literal_epb3 = [
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x00, 0x00, 0x03, 0x03, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x78,
+        ];
+        assert_eq!(
+            h265_codec_string_from_annexb(&literal_epb3).as_deref(),
+            Some("hev1.1.C00000.L120.0")
+        );
+
+        // Enhancement-layer SPS (nuh_layer_id != 0) must be skipped, continuing to base-layer SPS.
+        let mut layered = vec![
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x09, // nuh_layer_id = 1
+            0x01, 0xC2, 0x00, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAA,
+        ];
+        layered.extend_from_slice(&sps_main);
+        assert_eq!(
+            h265_codec_string_from_annexb(&layered).as_deref(),
+            Some("hev1.1.6.L120.90")
+        );
+
+        // Profile spaces A/B/C and multi-byte constraints (escaped `00 00 03 00 01` for compat=1).
+        for (bits, ch) in [(0b01 << 6, "A"), (0b10 << 6, "B"), (0b11 << 6, "C")] {
+            let sps = [
+                0x00,
+                0x00,
+                0x00,
+                0x01,
+                0x42,
+                0x01,
+                0x01,
+                bits | 0x04,
+                0x00,
+                0x00,
+                0x03,
+                0x00,
+                0x01,
+                0x80,
+                0x00,
+                0x05,
+                0x00,
+                0x00,
+                0x00,
+                0x7B,
+            ];
+            assert_eq!(
+                h265_codec_string_from_annexb(&sps),
+                Some(format!("hev1.{ch}4.80000000.L123.80.0.5"))
+            );
+        }
+    }
+
+    #[test]
+    fn video_codec_metadata_and_negotiation_edge_cases() {
+        use std::collections::HashSet;
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        let mut keys = HashSet::new();
+        for c in VideoCodec::ALL {
+            assert_eq!(VideoCodec::from_id(c.id()), Some(c));
+            assert!(ids.insert(c.id()));
+            assert!(!c.default_codec_string().is_empty());
+            assert!(names.insert(c.display_name()));
+            assert!(keys.insert(c.config_key()));
+        }
+        assert_eq!(VideoCodec::from_id(0), None);
+        assert_eq!(VideoCodec::from_id(5), None);
+
+        // Zero viewers -> Available when host has encoder; NoHostEncoder takes precedence.
+        assert_eq!(
+            codec_availability(VideoCodec::H265, true, [] as [&[VideoCodec]; 0]),
+            CodecAvailability::Available
+        );
+        assert_eq!(
+            codec_availability(VideoCodec::H265, false, [[VideoCodec::Vp9].as_slice()]),
+            CodecAvailability::NoHostEncoder
+        );
+
+        // Preferred absent from host_supported falls back to first eligible host codec.
+        let neg_missing_pref = CodecNegotiator::with_host_codecs(
+            VideoCodec::Av1,
+            None,
+            vec![VideoCodec::H265, VideoCodec::Vp9],
+        );
+        assert_eq!(
+            neg_missing_pref
+                .negotiate([[VideoCodec::Av1].as_slice(), [VideoCodec::Vp9].as_slice()]),
+            VideoCodec::H265
+        );
+
+        // Empty host_supported falls back to preferred.
+        let neg_empty_host = CodecNegotiator::with_host_codecs(VideoCodec::H265, None, vec![]);
+        assert_eq!(
+            neg_empty_host.negotiate([[VideoCodec::H264].as_slice()]),
+            VideoCodec::H265
+        );
+
+        // Forced H.265 / VP9 overrides viewer caps.
+        for forced in [VideoCodec::H265, VideoCodec::Vp9] {
+            let fneg = CodecNegotiator::new(VideoCodec::Av1, Some(forced));
+            assert_eq!(fneg.negotiate([[VideoCodec::H264].as_slice()]), forced);
+        }
+    }
+
+    #[test]
+    fn four_codec_negotiation_downgrades_upgrades_and_reports_availability() {
+        let mut neg = CodecNegotiator::with_host_codecs(
+            VideoCodec::Av1,
+            None,
+            vec![
+                VideoCodec::Av1,
+                VideoCodec::H265,
+                VideoCodec::H264,
+                VideoCodec::Vp9,
+            ],
+        );
+        // Single viewer supporting all 4 -> preferred AV1.
+        let v_all = [
+            VideoCodec::Av1,
+            VideoCodec::H265,
+            VideoCodec::H264,
+            VideoCodec::Vp9,
+        ];
+        let v_no_av1 = [VideoCodec::H265, VideoCodec::H264, VideoCodec::Vp9];
+        let v_h264_vp9 = [VideoCodec::H264, VideoCodec::Vp9];
+        let v_vp9 = [VideoCodec::Vp9];
+
+        assert_eq!(neg.negotiate([v_all.as_slice()]), VideoCodec::Av1);
+        // Viewer without AV1 joins -> downgrades to H.265.
+        assert_eq!(
+            neg.negotiate([v_all.as_slice(), v_no_av1.as_slice()]),
+            VideoCodec::H265
+        );
+        // Viewer without AV1/H.265 joins -> downgrades to H.264.
+        assert_eq!(
+            neg.negotiate([v_all.as_slice(), v_no_av1.as_slice(), v_h264_vp9.as_slice()]),
+            VideoCodec::H264
+        );
+        // VP9-only viewer joins -> downgrades to VP9.
+        assert_eq!(
+            neg.negotiate([v_all.as_slice(), v_vp9.as_slice()]),
+            VideoCodec::Vp9
+        );
+        // VP9-only viewer leaves -> auto-upgrades back to preferred AV1.
+        assert_eq!(neg.negotiate([v_all.as_slice()]), VideoCodec::Av1);
+
+        // Availability checks.
+        assert_eq!(
+            codec_availability(VideoCodec::Av1, false, [v_all.as_slice()]),
+            CodecAvailability::NoHostEncoder
+        );
+        assert_eq!(
+            codec_availability(VideoCodec::Av1, true, [v_all.as_slice(), v_vp9.as_slice()]),
+            CodecAvailability::ViewerUnsupported {
+                supported: 1,
+                total: 2
+            }
+        );
+        assert_eq!(
+            codec_availability(VideoCodec::Vp9, true, [v_all.as_slice(), v_vp9.as_slice()]),
+            CodecAvailability::Available
+        );
+
+        // Changing host_supported skips unavailable host codecs.
+        neg.set_host_supported(vec![VideoCodec::H264, VideoCodec::Vp9]);
+        assert_eq!(neg.negotiate([v_all.as_slice()]), VideoCodec::H264);
     }
 
     #[test]

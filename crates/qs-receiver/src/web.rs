@@ -231,8 +231,14 @@ pub fn parse_video_codecs(names: &[String]) -> Vec<VideoCodec> {
             "av1" | "av01" if !out.contains(&VideoCodec::Av1) => {
                 out.push(VideoCodec::Av1);
             }
+            "h265" | "hevc" | "hev1" | "hvc1" if !out.contains(&VideoCodec::H265) => {
+                out.push(VideoCodec::H265);
+            }
             "h264" | "avc" | "avc1" if !out.contains(&VideoCodec::H264) => {
                 out.push(VideoCodec::H264);
+            }
+            "vp9" | "vp09" if !out.contains(&VideoCodec::Vp9) => {
+                out.push(VideoCodec::Vp9);
             }
             _ => {}
         }
@@ -597,8 +603,22 @@ mod tests {
     #[test]
     fn codec_parsing_dedups_and_defaults() {
         assert_eq!(
-            parse_video_codecs(&["AV1".into(), "av01".into(), "H264".into()]),
-            vec![VideoCodec::Av1, VideoCodec::H264]
+            parse_video_codecs(&[
+                "AV1".into(),
+                "av01".into(),
+                "hevc".into(),
+                "H265".into(),
+                "hvc1".into(),
+                "H264".into(),
+                "vp09".into(),
+                "VP9".into(),
+            ]),
+            vec![
+                VideoCodec::Av1,
+                VideoCodec::H265,
+                VideoCodec::H264,
+                VideoCodec::Vp9,
+            ]
         );
         assert_eq!(parse_video_codecs(&[]), vec![VideoCodec::H264]);
         assert_eq!(parse_audio_codecs(&["OPUS".into()]), vec![AudioCodec::Opus]);

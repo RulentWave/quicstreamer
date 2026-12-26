@@ -29,6 +29,7 @@ tracing-subscriber.workspace = true
 gstreamer.workspace = true
 gstreamer-app.workspace = true
 gstreamer-video.workspace = true
+ratatui.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]

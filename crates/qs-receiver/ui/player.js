@@ -176,6 +176,26 @@
     return { node, gain };
   }
 
+  function alternateHevcCodecString(codecStr) {
+    if (typeof codecStr !== "string") return null;
+    if (codecStr.startsWith("hev1.")) return "hvc1." + codecStr.slice(5);
+    if (codecStr.startsWith("hvc1.")) return "hev1." + codecStr.slice(5);
+    return null;
+  }
+
+  function buildVideoProbeCandidates(codecStr) {
+    const out = [
+      { codec: codecStr, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" },
+      { codec: codecStr, optimizeForLatency: true, hardwareAcceleration: "no-preference" },
+    ];
+    const alt = alternateHevcCodecString(codecStr);
+    if (alt) {
+      out.push({ codec: alt, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" });
+      out.push({ codec: alt, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
+    }
+    return out;
+  }
+
   // Expose pure helpers for Node unit testing without affecting browsers.
   if (typeof globalThis !== "undefined" && typeof document === "undefined") {
     globalThis.__qsPlayerHelpers = {
@@ -189,6 +209,8 @@
       nextAudioFailureAction,
       needsAudioContextReset,
       attachAudioGraph,
+      alternateHevcCodecString,
+      buildVideoProbeCandidates,
     };
     return;
   }
@@ -229,6 +251,7 @@
   let framesDecodedInWindow = 0;
   let lastFpsTick = performance.now();
   let lastResolution = "—";
+  let lastConfiguredFps = null;
   let lastFps = 0;
 
   let audioCtx = null;
@@ -275,6 +298,16 @@
     if (pathEl) {
       pathEl.textContent = "—";
       pathEl.className = "";
+    }
+  }
+
+  function resetVideoHud() {
+    lastResolution = "—";
+    lastConfiguredFps = null;
+    renderResolutionHud();
+    const codecEl = $("st-codec");
+    if (codecEl) {
+      codecEl.textContent = "—";
     }
   }
 
@@ -329,31 +362,51 @@
     }
   }
 
+  async function probeFirstSupported(candidates) {
+    for (const candidate of candidates) {
+      try {
+        const check = await VideoDecoder.isConfigSupported(candidate);
+        if (check.supported) return candidate;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function renderResolutionHud() {
+    const el = $("st-res");
+    if (!el) return;
+    el.textContent =
+      lastConfiguredFps != null && lastResolution !== "—"
+        ? `${lastResolution} @ ${lastConfiguredFps}`
+        : lastResolution;
+  }
+
   async function probeCapabilities() {
     const vCaps = [];
     if (typeof VideoDecoder === "function") {
-      try {
-        const av1 = await VideoDecoder.isConfigSupported({
-          codec: "av01.0.08M.08",
-          optimizeForLatency: true,
-        });
-        if (av1.supported) vCaps.push("av1");
-      } catch (_) {}
-      try {
-        const h264 = await VideoDecoder.isConfigSupported({
-          codec: "avc1.640028",
-          optimizeForLatency: true,
-        });
-        if (h264.supported) {
-          vCaps.push("h264");
-        } else {
-          const base = await VideoDecoder.isConfigSupported({
-            codec: "avc1.42E01F",
-            optimizeForLatency: true,
-          });
-          if (base.supported) vCaps.push("h264");
+      const codecProbes = [
+        ["av1", [{ codec: "av01.0.08M.08", optimizeForLatency: true }]],
+        [
+          "h265",
+          [
+            { codec: "hev1.1.6.L120.90", optimizeForLatency: true },
+            { codec: "hvc1.1.6.L120.90", optimizeForLatency: true },
+          ],
+        ],
+        [
+          "h264",
+          [
+            { codec: "avc1.640028", optimizeForLatency: true },
+            { codec: "avc1.42E01F", optimizeForLatency: true },
+          ],
+        ],
+        ["vp9", [{ codec: "vp09.00.41.08", optimizeForLatency: true }]],
+      ];
+      for (const [name, candidates] of codecProbes) {
+        if (await probeFirstSupported(candidates)) {
+          vCaps.push(name);
         }
-      } catch (_) {}
+      }
     }
     if (vCaps.length > 0) supportedVideo = vCaps;
 
@@ -451,6 +504,7 @@
     audioRetryTimestamps = [];
     audioPacketsReceived = 0;
     audioWorkletStats = null;
+    resetVideoHud();
     resetPathHud();
     framesDecodedInWindow = 0;
     renderAudioHud();
@@ -525,6 +579,10 @@
       currentVideoCodecString === cfg.codec_string &&
       videoDecoder.state === "configured"
     ) {
+      $("st-codec").textContent = cfg.codec;
+      lastResolution = `${cfg.width}x${cfg.height}`;
+      lastConfiguredFps = cfg.fps;
+      renderResolutionHud();
       return;
     }
 
@@ -543,23 +601,11 @@
     closePendingFrame();
     awaitingKeyframe = true;
 
-    let chosen = {
+    const candidates = buildVideoProbeCandidates(cfg.codec_string);
+    const chosen = (await probeFirstSupported(candidates)) || {
       codec: cfg.codec_string,
       optimizeForLatency: true,
-      hardwareAcceleration: "prefer-hardware",
     };
-    try {
-      const check = await VideoDecoder.isConfigSupported(chosen);
-      if (!check.supported) {
-        chosen = {
-          codec: cfg.codec_string,
-          optimizeForLatency: true,
-          hardwareAcceleration: "no-preference",
-        };
-      }
-    } catch (_) {
-      chosen = { codec: cfg.codec_string, optimizeForLatency: true };
-    }
 
     if (myGen !== videoConfigGen) return;
 
@@ -571,7 +617,8 @@
       clearDecoderError();
       $("st-codec").textContent = cfg.codec;
       lastResolution = `${cfg.width}x${cfg.height}`;
-      $("st-res").textContent = `${lastResolution} @ ${cfg.fps}`;
+      lastConfiguredFps = cfg.fps;
+      renderResolutionHud();
       requestKeyframe();
     } catch (err) {
       videoDecoder = null;
@@ -927,11 +974,19 @@
         }, DECODER_RETRY_DELAY_MS);
       } finally {
         audioInitPromise = null;
-        if (pendingAudioReinit) {
-          pendingAudioReinit = false;
-          if (audioConfig && audioConfig.enabled && audioState === "idle") {
-            ensureAudioPipeline(audioConfig);
-          }
+        const wasPending = pendingAudioReinit;
+        pendingAudioReinit = false;
+        const pendingKey =
+          audioConfig && audioConfig.enabled
+            ? `${audioConfig.sample_rate}:${audioConfig.channels}`
+            : null;
+        // Also replay when `teardownAudioDecoder()` inside `catch` cleared
+        // `pendingAudioReinit` after a new config key arrived mid-init.
+        if (
+          pendingKey !== null &&
+          ((wasPending && audioState === "idle") || pendingKey !== activeAudioKey)
+        ) {
+          ensureAudioPipeline(audioConfig);
         }
       }
     })();
@@ -1070,7 +1125,7 @@
         }
         case "stats":
           $("st-codec").textContent = msg.active_codec || $("st-codec").textContent;
-          $("st-res").textContent = lastResolution;
+          renderResolutionHud();
           $("st-fps").textContent = `${lastFps}`;
           $("st-rtt").textContent = msg.rtt_ms == null ? "—" : `${msg.rtt_ms} ms`;
           $("st-loss").textContent = `${msg.loss_pct.toFixed(1)}%`;
