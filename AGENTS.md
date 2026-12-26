@@ -1,6 +1,6 @@
 # QuicStreamer Engineering Guidelines (`AGENTS.md`)
 
-QuicStreamer is a low-latency P2P gaming and screen-streaming platform built in Rust (Linux Wayland/PipeWire/VA-API host to macOS, Windows, and Linux WebCodecs browser viewers over Iroh QUIC reliable unidirectional streams).
+QuicStreamer is a P2P gaming and screen-streaming platform built in Rust (Linux Wayland/PipeWire/VA-API host to macOS, Windows, and Linux WebCodecs browser viewers over Iroh QUIC reliable unidirectional streams).
 
 The host uses a **Configure-First, Persistent-Ticket (`Standby` ↔ `Live`)** architecture: stream parameters (codec, encoder, rate control, fixed bitrate, QP, speed preset, resolution cap, FPS, audio source, audio bitrate) are configured before streaming starts and stay immutable while `Live`. Stopping a stream returns viewers to `Standby` on the **same session ticket** so parameters can be changed cleanly without hot-swapping live encoder branches. Video and audio travel over separate **reliable QUIC unidirectional streams** with length-prefixed framing and generous bounded buffers so transient network jitter causes brief buffering rather than frame corruption or `0 kbps` stalls.
 
