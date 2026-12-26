@@ -29,28 +29,105 @@
     }
   }
 
+  function buildOpusHead(sampleRate = 48000, channels = 2) {
+    const buf = new ArrayBuffer(19);
+    const bytes = new Uint8Array(buf);
+    const view = new DataView(buf);
+    // RFC 7845 §5.1 Identification Header: "OpusHead"
+    bytes[0] = 0x4f; // O
+    bytes[1] = 0x70; // p
+    bytes[2] = 0x75; // u
+    bytes[3] = 0x73; // s
+    bytes[4] = 0x48; // H
+    bytes[5] = 0x65; // e
+    bytes[6] = 0x61; // a
+    bytes[7] = 0x64; // d
+    view.setUint8(8, 1); // version
+    view.setUint8(9, channels); // channel count
+    view.setUint16(10, 0, true); // pre-skip (LE)
+    view.setUint32(12, sampleRate >>> 0, true); // input sample rate (LE)
+    view.setInt16(16, 0, true); // output gain (LE)
+    view.setUint8(18, 0); // mapping family 0
+    return bytes;
+  }
+
+  function makeTypedBufferForFormat(format, count) {
+    switch (format) {
+      case "f32":
+        return { arr: new Float32Array(count), scale: 1, bias: 0 };
+      case "s16":
+      case "s16-planar":
+        return { arr: new Int16Array(count), scale: 1 / 32768, bias: 0 };
+      case "s32":
+      case "s32-planar":
+        return { arr: new Int32Array(count), scale: 1 / 2147483648, bias: 0 };
+      case "u8":
+      case "u8-planar":
+        return { arr: new Uint8Array(count), scale: 1 / 128, bias: -128 };
+      default:
+        return null;
+    }
+  }
+
   function consumeAudioData(audioData, postFn) {
     try {
       const chCount = audioData.numberOfChannels;
       const n = audioData.numberOfFrames;
       const left = new Float32Array(n);
       const right = new Float32Array(n);
-      if (audioData.format && audioData.format.startsWith("f32-planar")) {
+      const fmt = audioData.format || "";
+      let copied = false;
+
+      // Always try the spec-mandated `f32-planar` conversion target first.
+      try {
         audioData.copyTo(left, { planeIndex: 0, format: "f32-planar" });
         if (chCount > 1) {
           audioData.copyTo(right, { planeIndex: 1, format: "f32-planar" });
         } else {
           right.set(left);
         }
-      } else {
-        const inter = new Float32Array(n * chCount);
-        audioData.copyTo(inter, { planeIndex: 0, format: "f32" });
-        for (let i = 0; i < n; i++) {
-          left[i] = inter[i * chCount];
-          right[i] = chCount > 1 ? inter[i * chCount + 1] : left[i];
+        copied = true;
+      } catch (err) {
+        if (!fmt || fmt === "f32-planar") {
+          throw err;
         }
+        const nativeSpec = makeTypedBufferForFormat(fmt, fmt.endsWith("-planar") ? n : n * chCount);
+        if (!nativeSpec) {
+          throw err;
+        }
+        if (fmt.endsWith("-planar")) {
+          const p0 = nativeSpec.arr;
+          audioData.copyTo(p0, { planeIndex: 0, format: fmt });
+          for (let i = 0; i < n; i++) {
+            left[i] = (p0[i] + nativeSpec.bias) * nativeSpec.scale;
+          }
+          if (chCount > 1) {
+            const p1 = makeTypedBufferForFormat(fmt, n).arr;
+            audioData.copyTo(p1, { planeIndex: 1, format: fmt });
+            for (let i = 0; i < n; i++) {
+              right[i] = (p1[i] + nativeSpec.bias) * nativeSpec.scale;
+            }
+          } else {
+            right.set(left);
+          }
+        } else {
+          const inter = nativeSpec.arr;
+          audioData.copyTo(inter, { planeIndex: 0, format: fmt });
+          for (let i = 0; i < n; i++) {
+            const base = i * chCount;
+            left[i] = (inter[base] + nativeSpec.bias) * nativeSpec.scale;
+            right[i] =
+              chCount > 1
+                ? (inter[base + 1] + nativeSpec.bias) * nativeSpec.scale
+                : left[i];
+          }
+        }
+        copied = true;
       }
-      postFn(left, right);
+
+      if (copied) {
+        postFn(left, right, audioData.sampleRate);
+      }
     } finally {
       audioData.close();
     }
@@ -106,6 +183,7 @@
       computeFps,
       consumeVideoFrame,
       consumeAudioData,
+      buildOpusHead,
       configureWithCloseOnError,
       recordRetry,
       nextAudioFailureAction,
@@ -134,6 +212,8 @@
 
   let ws = null;
   let connectionState = "disconnected";
+  let lastStatusMessage = "Disconnected";
+  let lastPathKind = null;
   let lastErrorText = null;
   let supportedVideo = ["h264"];
   let supportedAudio = [];
@@ -166,6 +246,13 @@
   let audioGen = 0;
   let audioRetryTimer = null;
   let audioRetryTimestamps = [];
+  let audioNeedsOpusHead = false;
+  let audioPacketsReceived = 0;
+  let audioWorkletStats = null;
+  let audioErrorText = null;
+  let audioErrorDismissed = false;
+  // Explicit 3-state banner mode: "hidden" | "unlock" | "error"
+  let audioBannerMode = "hidden";
   let muted = false;
 
   function canDisconnect() {
@@ -176,24 +263,47 @@
     );
   }
 
+  function formatConnectedBadgeText(base) {
+    if (lastPathKind === "direct") return `${base} · Direct`;
+    if (lastPathKind === "relay") return `${base} · Relay`;
+    return base;
+  }
+
+  function resetPathHud() {
+    lastPathKind = null;
+    const pathEl = $("st-path");
+    if (pathEl) {
+      pathEl.textContent = "—";
+      pathEl.className = "";
+    }
+  }
+
   function renderStatusBadge() {
     if (lastErrorText && connectionState !== "disconnected") {
       statusBadge.className = "badge error";
       statusBadge.textContent = lastErrorText;
     } else {
       statusBadge.className = `badge ${connectionState}`;
+      statusBadge.textContent =
+        connectionState === "connected"
+          ? formatConnectedBadgeText(lastStatusMessage)
+          : lastStatusMessage;
     }
     connectBtn.textContent = canDisconnect() ? "Disconnect" : "Connect";
   }
 
   function setStatus(state, message) {
     connectionState = state;
-    if (state === "connected" || state === "disconnected") {
+    lastStatusMessage = message;
+    if (state === "connected") {
       lastErrorText = null;
+    } else {
+      resetPathHud();
+      if (state === "disconnected") {
+        lastErrorText = null;
+      }
     }
-    statusBadge.className = `badge ${state}`;
-    statusBadge.textContent = message;
-    connectBtn.textContent = canDisconnect() ? "Disconnect" : "Connect";
+    renderStatusBadge();
   }
 
   function setDecoderError(message) {
@@ -204,10 +314,7 @@
   function clearDecoderError() {
     if (lastErrorText !== null) {
       lastErrorText = null;
-      statusBadge.className = `badge ${connectionState}`;
-      statusBadge.textContent =
-        connectionState === "connected" ? "Connected" : statusBadge.textContent;
-      connectBtn.textContent = canDisconnect() ? "Disconnect" : "Connect";
+      renderStatusBadge();
     }
   }
 
@@ -251,6 +358,7 @@
     if (vCaps.length > 0) supportedVideo = vCaps;
 
     const aCaps = [];
+    audioNeedsOpusHead = false;
     if (typeof AudioDecoder === "function") {
       try {
         const opus = await AudioDecoder.isConfigSupported({
@@ -258,7 +366,20 @@
           sampleRate: 48000,
           numberOfChannels: 2,
         });
-        if (opus.supported) aCaps.push("opus");
+        if (opus.supported) {
+          aCaps.push("opus");
+        } else {
+          const opusHead = await AudioDecoder.isConfigSupported({
+            codec: "opus",
+            sampleRate: 48000,
+            numberOfChannels: 2,
+            description: buildOpusHead(48000, 2),
+          });
+          if (opusHead.supported) {
+            aCaps.push("opus");
+            audioNeedsOpusHead = true;
+          }
+        }
       } catch (_) {}
     }
     supportedAudio = aCaps;
@@ -314,7 +435,8 @@
       } catch (_) {}
     }
     activeAudioKey = null;
-    audioState = "idle";
+    audioWorkletStats = null;
+    setAudioState("idle");
     if (audioNode) {
       audioNode.port.postMessage({ type: "reset" });
     }
@@ -327,7 +449,11 @@
     teardownAudioDecoder();
     audioConfig = null;
     audioRetryTimestamps = [];
+    audioPacketsReceived = 0;
+    audioWorkletStats = null;
+    resetPathHud();
     framesDecodedInWindow = 0;
+    renderAudioHud();
   }
 
   function renderLoop() {
@@ -464,24 +590,30 @@
           } catch (_) {}
           return;
         }
-        consumeAudioData(audioData, (left, right) => {
-          if (audioNode) {
-            audioNode.port.postMessage(
-              { type: "push", left, right },
-              [left.buffer, right.buffer]
-            );
-          }
-        });
+        try {
+          consumeAudioData(audioData, (left, right, sampleRate) => {
+            if (audioNode) {
+              audioNode.port.postMessage(
+                { type: "push", left, right, sampleRate },
+                [left.buffer, right.buffer]
+              );
+            }
+          });
+          clearAudioError();
+        } catch (err) {
+          console.warn("AudioData copy error:", err);
+          setAudioError(`Audio decode error: ${err.message || err}`);
+        }
       },
       error: (err) => {
         if (gen !== audioGen || self !== audioDecoder) return;
         console.warn("AudioDecoder closed with error; recreating:", err);
         audioDecoder = null;
         if (!recordRetry(audioRetryTimestamps)) {
-          audioState = "failed";
+          setAudioState("failed", `Audio decoder failed: ${err.message || err}`);
           return;
         }
-        audioState = "backoff";
+        setAudioState("backoff");
         if (audioRetryTimer !== null) clearTimeout(audioRetryTimer);
         audioRetryTimer = setTimeout(() => {
           audioRetryTimer = null;
@@ -489,43 +621,131 @@
           try {
             audioDecoder = createAudioDecoderInstance(audioConfig, gen);
             activeAudioKey = `${audioConfig.sample_rate}:${audioConfig.channels}`;
-            audioState = "configured";
+            setAudioState("configured");
           } catch (recreateErr) {
             console.warn("Failed to recreate AudioDecoder:", recreateErr);
-            audioState = "failed";
+            setAudioState(
+              "failed",
+              `Audio decoder failed: ${recreateErr.message || recreateErr}`
+            );
           }
         }, DECODER_RETRY_DELAY_MS);
       },
     });
-    return configureWithCloseOnError(self, {
+    const decCfg = {
       codec: "opus",
       sampleRate: cfg.sample_rate,
       numberOfChannels: cfg.channels,
-    });
+    };
+    if (audioNeedsOpusHead) {
+      decCfg.description = buildOpusHead(cfg.sample_rate, cfg.channels);
+    }
+    return configureWithCloseOnError(self, decCfg);
+  }
+
+  function renderAudioHud() {
+    const el = $("st-audio");
+    if (!el) return;
+    if (!audioConfig || !audioConfig.enabled) {
+      el.textContent = "Off";
+      return;
+    }
+    if (audioErrorText || audioState === "failed") {
+      el.textContent = audioErrorText || "Unsupported (use Chrome/Firefox)";
+      return;
+    }
+    if (audioCtx && audioCtx.state !== "running") {
+      el.textContent = "Suspended (click)";
+      return;
+    }
+    if (audioWorkletStats) {
+      const outKhz = `${Math.round(audioWorkletStats.sampleRate / 100) / 10}kHz`;
+      let text = `${outKhz} · ${audioWorkletStats.bufferedMs}ms · ${audioWorkletStats.underruns}u/${audioWorkletStats.trims}t`;
+      if (
+        typeof audioWorkletStats.inputSampleRate === "number" &&
+        Math.abs(audioWorkletStats.inputSampleRate - audioWorkletStats.sampleRate) > 1
+      ) {
+        const inKhz = `${Math.round(audioWorkletStats.inputSampleRate / 100) / 10}kHz`;
+        text += ` ← ${inKhz}`;
+      }
+      el.textContent = text;
+      return;
+    }
+    if (audioPacketsReceived === 0) {
+      el.textContent = "Waiting (0 pkts)";
+      return;
+    }
+    el.textContent = "Starting...";
+  }
+
+  function setAudioError(text) {
+    const next = text || "Audio decoder failed";
+    if (next === audioErrorText) return;
+    audioErrorText = next;
+    audioErrorDismissed = false;
+    syncAudioUnlockBanner();
+  }
+
+  function clearAudioError() {
+    if (audioErrorText === null) return;
+    audioErrorText = null;
+    audioErrorDismissed = false;
+    syncAudioUnlockBanner();
+  }
+
+  function setAudioState(state, errorText = null) {
+    audioState = state;
+    const nextError = state === "failed" ? errorText || "Audio decoder failed" : null;
+    if (nextError !== audioErrorText) {
+      audioErrorText = nextError;
+      audioErrorDismissed = false;
+    }
+    syncAudioUnlockBanner();
   }
 
   function syncAudioUnlockBanner() {
-    if (!audioCtx) {
-      audioUnlockBtn.classList.add("hidden");
+    const hasError = Boolean(audioErrorText) || audioState === "failed";
+    if (audioConfig && audioConfig.enabled && hasError && !audioErrorDismissed) {
+      audioBannerMode = "error";
+      audioUnlockBtn.textContent = audioErrorText || "Audio decoder failed";
+      audioUnlockBtn.title = "Click to dismiss";
+      audioUnlockBtn.classList.add("error");
+      audioUnlockBtn.classList.remove("hidden");
+      renderAudioHud();
       return;
     }
-    if (audioCtx.state === "running") {
-      audioUnlockBtn.classList.add("hidden");
-    } else if (audioConfig && audioConfig.enabled) {
+    if (
+      !hasError &&
+      audioCtx &&
+      audioCtx.state !== "running" &&
+      audioConfig &&
+      audioConfig.enabled
+    ) {
+      audioBannerMode = "unlock";
+      audioUnlockBtn.textContent = "Click to enable audio";
+      audioUnlockBtn.title = "";
+      audioUnlockBtn.classList.remove("error");
       audioUnlockBtn.classList.remove("hidden");
-    } else {
-      audioUnlockBtn.classList.add("hidden");
+      renderAudioHud();
+      return;
     }
+    audioBannerMode = "hidden";
+    audioUnlockBtn.title = "";
+    audioUnlockBtn.classList.remove("error");
+    audioUnlockBtn.classList.add("hidden");
+    renderAudioHud();
   }
 
   async function ensureAudioPipeline(cfg) {
     if (!cfg || !cfg.enabled) {
       teardownAudioDecoder();
-      syncAudioUnlockBanner();
       return;
     }
     if (typeof AudioDecoder !== "function") {
-      audioState = "failed";
+      setAudioState(
+        "failed",
+        "Audio unsupported in this browser — open in Chrome, Firefox, or Safari 26+"
+      );
       return;
     }
 
@@ -555,11 +775,11 @@
     let activeGen = startGen;
     let activeKey = targetKey;
     const isNewKey = activeAudioKey !== targetKey;
-    audioState = "initializing";
     activeAudioKey = targetKey;
     if (isNewKey) {
       audioRetryTimestamps = [];
     }
+    setAudioState("initializing");
 
     let createdCtx = null;
     async function ensureContextAndNode(targetSampleRate) {
@@ -580,13 +800,20 @@
         }
       }
       if (!audioCtx) {
-        createdCtx = new AudioContext({
-          sampleRate: targetSampleRate,
-          latencyHint: "interactive",
-        });
+        try {
+          createdCtx = new AudioContext({
+            sampleRate: targetSampleRate,
+            latencyHint: "interactive",
+          });
+        } catch (_) {
+          createdCtx = new AudioContext({ latencyHint: "interactive" });
+        }
         audioCtx = createdCtx;
         requestedAudioSampleRate = targetSampleRate;
         audioCtx.onstatechange = syncAudioUnlockBanner;
+        if (audioCtx.state === "suspended") {
+          audioCtx.resume().catch(() => {});
+        }
       }
       if (!audioNode) {
         const ctxForNode = audioCtx;
@@ -603,6 +830,14 @@
         // Commit both references only after the full graph connects cleanly.
         audioNode = graph.node;
         gainNode = graph.gain;
+        if (audioNode.port) {
+          audioNode.port.onmessage = (ev) => {
+            if (ev.data && ev.data.type === "stats") {
+              audioWorkletStats = ev.data;
+              renderAudioHud();
+            }
+          };
+        }
       }
       return true;
     }
@@ -652,8 +887,7 @@
         activeGen = audioGen;
         activeAudioKey = activeKey;
         audioDecoder = createAudioDecoderInstance(latestCfg, activeGen);
-        audioState = "configured";
-        syncAudioUnlockBanner();
+        setAudioState("configured");
       } catch (err) {
         console.warn("Audio pipeline initialization failed:", err);
         if (createdCtx && createdCtx === audioCtx && !audioNode) {
@@ -677,15 +911,18 @@
         const retryGen = audioGen;
         activeAudioKey = activeKey;
         if (action === "failed") {
-          audioState = "failed";
+          setAudioState(
+            "failed",
+            `Audio decoder failed: ${err && err.message ? err.message : err}`
+          );
           return;
         }
-        audioState = "backoff";
+        setAudioState("backoff");
         if (audioRetryTimer !== null) clearTimeout(audioRetryTimer);
         audioRetryTimer = setTimeout(() => {
           audioRetryTimer = null;
           if (retryGen !== audioGen || !audioConfig || !audioConfig.enabled) return;
-          audioState = "idle";
+          setAudioState("idle");
           ensureAudioPipeline(audioConfig);
         }, DECODER_RETRY_DELAY_MS);
       } finally {
@@ -740,6 +977,7 @@
       }
     } else if (kind === 2) {
       if (!audioConfig || !audioConfig.enabled) return;
+      audioPacketsReceived += 1;
       if (audioState === "idle") {
         ensureAudioPipeline(audioConfig);
         return;
@@ -760,7 +998,9 @@
             data: payload,
           })
         );
-      } catch (_) {}
+      } catch (err) {
+        console.warn("AudioDecoder.decode error:", err);
+      }
     }
   }
 
@@ -816,13 +1056,15 @@
           const nextKey = `${next.sample_rate}:${next.channels}`;
           if (!next.enabled) {
             audioConfig = next;
+            audioPacketsReceived = 0;
             teardownAudioDecoder();
-            syncAudioUnlockBanner();
           } else if (nextKey !== activeAudioKey || audioState === "idle") {
             audioConfig = next;
             ensureAudioPipeline(audioConfig);
+            renderAudioHud();
           } else {
             audioConfig = next;
+            renderAudioHud();
           }
           break;
         }
@@ -837,6 +1079,21 @@
           $("st-host-br").textContent = `${(msg.host_bitrate_kbps / 1000).toFixed(2)} Mbps`;
           $("st-viewers").textContent = `${msg.viewer_count}`;
           $("st-dropped").textContent = `${msg.dropped_frames}`;
+          const pathEl = $("st-path");
+          if (pathEl) {
+            pathEl.textContent = msg.path_label || "—";
+            pathEl.className =
+              msg.path_kind === "direct"
+                ? "path-direct"
+                : msg.path_kind === "relay"
+                  ? "path-relay"
+                  : "";
+          }
+          lastPathKind = msg.path_kind || null;
+          if (connectionState === "connected" && !lastErrorText) {
+            renderStatusBadge();
+          }
+          renderAudioHud();
           break;
         case "error":
           setStatus("error", msg.message);
@@ -893,8 +1150,17 @@
     if (e.key === "Enter") startSession();
   });
 
-  audioUnlockBtn.addEventListener("click", tryResumeAudio);
+  audioUnlockBtn.addEventListener("click", () => {
+    if (audioBannerMode === "error") {
+      audioErrorDismissed = true;
+      syncAudioUnlockBanner();
+    } else if (audioBannerMode === "unlock") {
+      tryResumeAudio();
+    }
+  });
   window.addEventListener("pointerdown", tryResumeAudio, { passive: true });
+  window.addEventListener("click", tryResumeAudio, { passive: true });
+  window.addEventListener("touchend", tryResumeAudio, { passive: true });
   window.addEventListener("keydown", (e) => {
     tryResumeAudio();
     if (e.target.tagName === "INPUT") return;

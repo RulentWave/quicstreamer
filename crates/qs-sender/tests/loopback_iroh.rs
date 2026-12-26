@@ -153,8 +153,14 @@ async fn iroh_loopback_streams_video_audio_pli_stats_and_shuts_down_cleanly() {
             Ok(Some(ClientEvent::AudioConfig(None))) => {
                 got_audio_off = true;
             }
-            Ok(Some(ClientEvent::Stats { active_codec, .. })) => {
+            Ok(Some(ClientEvent::Stats {
+                active_codec, path, ..
+            })) => {
                 assert_eq!(active_codec, Some(VideoCodec::Av1));
+                assert!(
+                    path.is_direct(),
+                    "expected direct loopback path, got {path:?}"
+                );
                 got_stats = true;
             }
             Ok(Some(_)) => continue,
@@ -165,6 +171,11 @@ async fn iroh_loopback_streams_video_audio_pli_stats_and_shuts_down_cleanly() {
         }
     }
     assert!(got_vcfg && got_stats && got_audio_off);
+
+    let snap = server.status_snapshot().await;
+    assert_eq!(snap.viewers.len(), 1);
+    assert!(snap.viewers[0].path.is_direct());
+    assert_eq!(server.viewer_paths().await, snap.viewers);
 
     let _ = v.cmd_tx.send(ConnectionCommand::Disconnect).await;
     tokio::time::timeout(Duration::from_secs(3), v.task)
@@ -273,6 +284,8 @@ async fn multi_viewer_codec_negotiation_stale_gen_rollback_and_viewer_cap() {
     let ticket_str = server.ticket.encode();
     assert_eq!(SessionTicket::decode(&ticket_str).unwrap().version, 1);
 
+    assert!(server.viewer_paths().await.is_empty());
+
     // Viewer 1 supports AV1 + H.264 -> stays AV1.
     let mut v1 =
         connect_test_viewer(&ticket_str, "V1", vec![VideoCodec::Av1, VideoCodec::H264]).await;
@@ -292,6 +305,10 @@ async fn multi_viewer_codec_negotiation_stale_gen_rollback_and_viewer_cap() {
     assert_eq!(cnt2, 2);
     assert_eq!(cs2.codec, VideoCodec::H264);
     assert!(cs2.generation > cs1.generation);
+    let vp2 = server.viewer_paths().await;
+    assert_eq!(vp2.len(), 2);
+    assert!(vp2[0].id < vp2[1].id);
+    assert!(vp2.iter().all(|v| v.path.is_direct()));
 
     // Stale AV1 frame from old generation must NOT overwrite active_codec or reach viewers.
     server

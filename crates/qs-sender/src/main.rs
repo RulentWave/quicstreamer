@@ -20,7 +20,7 @@ mod linux_main {
 
     use anyhow::{Context, Result};
     use clap::{Parser, ValueEnum};
-    use qs_proto::{AudioCodec, AudioConfig, MediaKind, VideoCodec, VideoConfig};
+    use qs_proto::{AudioCodec, AudioConfig, MediaKind, PathCounts, VideoCodec, VideoConfig};
     use qs_sender::audio_pw::{
         AudioNodeKind, AudioSelection, AudioTargetNode, default_capture_node_name,
         find_audio_node_index, list_audio_nodes, resolve_audio_targets,
@@ -196,7 +196,8 @@ mod linux_main {
         }
         let chosen: Vec<&AudioTargetNode> = indices
             .into_iter()
-            .filter_map(|n| (n >= 2).then(|| &nodes[n - 2]))
+            .filter(|&n| n >= 2)
+            .map(|n| &nodes[n - 2])
             .collect();
         AudioSelection::from_nodes(&chosen)
     }
@@ -317,9 +318,9 @@ mod linux_main {
                 let _ = write!(out, "\x1b[{lines}A");
             }
             let _ = write!(out, "\r\x1b[2K=== Audio Source Selection ===\r\n");
-            for i in 0..total {
+            for (i, &is_selected) in selected.iter().enumerate().take(total) {
                 let arrow = if i == cursor { ">" } else { " " };
-                let mark = if selected[i] { "x" } else { " " };
+                let mark = if is_selected { "x" } else { " " };
                 let label = match i {
                     0 => "No audio (video only)".to_string(),
                     1 => "Default system output sink (monitor)".to_string(),
@@ -380,7 +381,8 @@ mod linux_main {
                     let chosen: Vec<&AudioTargetNode> = selected
                         .iter()
                         .enumerate()
-                        .filter_map(|(i, &on)| (on && i >= 2).then(|| &nodes[i - 2]))
+                        .filter(|&(i, &on)| on && i >= 2)
+                        .map(|(i, _)| &nodes[i - 2])
                         .collect();
                     let sel = if !chosen.is_empty() {
                         AudioSelection::from_nodes(&chosen)
@@ -714,6 +716,9 @@ mod linux_main {
 
         loop {
             tokio::select! {
+                biased;
+
+                // 1. Lifecycle & pipeline events.
                 _ = &mut shutdown => {
                     println!("\nStopping stream...");
                     break;
@@ -762,54 +767,10 @@ mod linux_main {
                         }
                     }
                 }
+                // 2. Control signals & telemetry (must never be starved by video).
                 _ = internal_pli.notified() => {
                     if let Some(ref p) = video_pipe {
                         p.force_keyframe();
-                    }
-                }
-                Some(vf) = video_rx.recv() => {
-                    if vf.codec_generation != current_gen {
-                        continue;
-                    }
-                    let vcfg = if vf.is_keyframe {
-                        Some(VideoConfig {
-                            codec: vf.codec,
-                            width: vf.width,
-                            height: vf.height,
-                            fps: cfg.fps,
-                            codec_string: vf.codec_string,
-                        })
-                    } else {
-                        None
-                    };
-                    server.send_frame(MediaFrame {
-                        kind: MediaKind::Video,
-                        codec_id: vf.codec.id(),
-                        codec_generation: vf.codec_generation,
-                        is_keyframe: vf.is_keyframe,
-                        pts_us: vf.pts_us,
-                        data: vf.data,
-                        video_config: vcfg,
-                    }).await;
-                }
-                af_opt = recv_audio_opt(&mut audio_runtime) => {
-                    match af_opt {
-                        Some(af) => {
-                            server.send_frame(MediaFrame {
-                                kind: MediaKind::Audio,
-                                codec_id: AudioCodec::Opus.id(),
-                                codec_generation: 0,
-                                is_keyframe: true,
-                                pts_us: af.pts_us,
-                                data: af.data,
-                                video_config: None,
-                            }).await;
-                        }
-                        None => {
-                            if let Some(ar) = audio_runtime.as_mut() {
-                                ar.audio_rx = None;
-                            }
-                        }
                     }
                 }
                 Some(()) = signals.pli_rx.recv() => {
@@ -901,16 +862,77 @@ mod linux_main {
                     }
                 }
                 _ = status_tick.tick() => {
-                    let (viewers, br, cs) = server.status_summary().await;
-                    if viewers > 0 {
+                    let snap = server.status_snapshot().await;
+                    if !snap.viewers.is_empty() {
+                        let counts = PathCounts::from_paths(snap.viewers.iter().map(|v| &v.path));
+                        let details = snap
+                            .viewers
+                            .iter()
+                            .map(|v| {
+                                format!(
+                                    "#{} {}: {}",
+                                    v.id,
+                                    v.name.as_deref().unwrap_or("anonymous"),
+                                    v.path.label()
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
                         info!(
-                            "Streaming {:?} (gen {}) @ {:.2} Mbps to {} viewer(s)",
-                            cs.codec,
-                            cs.generation,
-                            br as f64 / 1000.0,
-                            viewers
+                            "Streaming {:?} (gen {}) @ {:.2} Mbps to {} viewer(s) [{}] ({details})",
+                            snap.codec_state.codec,
+                            snap.codec_state.generation,
+                            snap.bitrate_kbps as f64 / 1000.0,
+                            snap.viewers.len(),
+                            counts.summary()
                         );
                     }
+                }
+                // 3. Media plane (audio strictly prioritized ahead of video).
+                af_opt = recv_audio_opt(&mut audio_runtime) => {
+                    match af_opt {
+                        Some(af) => {
+                            server.send_frame(MediaFrame {
+                                kind: MediaKind::Audio,
+                                codec_id: AudioCodec::Opus.id(),
+                                codec_generation: 0,
+                                is_keyframe: true,
+                                pts_us: af.pts_us,
+                                data: af.data,
+                                video_config: None,
+                            }).await;
+                        }
+                        None => {
+                            if let Some(ar) = audio_runtime.as_mut() {
+                                ar.audio_rx = None;
+                            }
+                        }
+                    }
+                }
+                Some(vf) = video_rx.recv() => {
+                    if vf.codec_generation != current_gen {
+                        continue;
+                    }
+                    let vcfg = if vf.is_keyframe {
+                        Some(VideoConfig {
+                            codec: vf.codec,
+                            width: vf.width,
+                            height: vf.height,
+                            fps: cfg.fps,
+                            codec_string: vf.codec_string,
+                        })
+                    } else {
+                        None
+                    };
+                    server.send_frame(MediaFrame {
+                        kind: MediaKind::Video,
+                        codec_id: vf.codec.id(),
+                        codec_generation: vf.codec_generation,
+                        is_keyframe: vf.is_keyframe,
+                        pts_us: vf.pts_us,
+                        data: vf.data,
+                        video_config: vcfg,
+                    }).await;
                 }
             }
         }

@@ -12,8 +12,9 @@ use iroh::{
     endpoint::{Connection, QuicTransportConfig, presets},
 };
 use qs_proto::{
-    ALPN, AudioCodec, AudioConfig, ClientControl, FLAG_KEYFRAME, FrameReassembler, KeyframeReason,
-    MediaKind, ReassembleOutcome, ServerControl, SessionTicket, VideoCodec, VideoConfig,
+    ALPN, AudioCodec, AudioConfig, ClientControl, ConnectionPath, FLAG_KEYFRAME, FrameReassembler,
+    KeyframeReason, MediaKind, ReassembleOutcome, ServerControl, SessionTicket, VideoCodec,
+    VideoConfig,
     control::{MAX_VIEWER_NAME_BYTES, MAX_VIEWER_NAME_CHARS},
     read_control_msg, write_control_msg,
 };
@@ -28,6 +29,16 @@ const STATS_INTERVAL: Duration = Duration::from_millis(500);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PLI_THROTTLE: Duration = Duration::from_millis(250);
 const MAX_PENDING_PINGS: usize = 16;
+
+fn selected_connection_path(conn: &Connection) -> ConnectionPath {
+    let paths = conn.paths();
+    ConnectionPath::select_from(
+        paths
+            .iter()
+            .filter(|p| p.is_selected())
+            .map(|p| (true, p.remote_addr().clone())),
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
@@ -56,6 +67,7 @@ pub enum ClientEvent {
         viewer_count: u16,
         active_codec: Option<VideoCodec>,
         decoded_fps: u16,
+        path: ConnectionPath,
     },
     Error(String),
 }
@@ -512,7 +524,23 @@ async fn run_single_connection(
     };
 
     let connected_at = Instant::now();
-    info!("Connected as viewer #{viewer_id} ({initial_viewer_count} viewer(s) total)");
+    let initial_path = selected_connection_path(&conn);
+    info!(
+        "Connected as viewer #{viewer_id} ({initial_viewer_count} viewer(s) total, path {})",
+        initial_path.label()
+    );
+    match &initial_path {
+        ConnectionPath::Relay(_) => {
+            warn!(
+                "Connected via {} (direct hole-punching may upgrade or may be rate-limited)",
+                initial_path.label()
+            );
+        }
+        ConnectionPath::Unknown => {
+            warn!("Connected with no selected transport path yet");
+        }
+        ConnectionPath::Direct(_) | ConnectionPath::Custom(_) => {}
+    }
     let _ = event_tx
         .send(ClientEvent::Status {
             state: "connected",
@@ -703,6 +731,7 @@ async fn run_single_connection(
     });
 
     // 4. Periodic telemetry & ping task (starts after one full interval, skips missed ticks).
+    let stats_conn = conn.clone();
     let stats_ctrl_tx = ctrl_tx.clone();
     let stats_reassembler = Arc::clone(&reassembler);
     let stats_event_tx = event_tx.clone();
@@ -713,6 +742,7 @@ async fn run_single_connection(
     let stats_viewers = Arc::clone(&viewer_count);
     let stats_codec = Arc::clone(&active_codec);
     tasks.spawn(async move {
+        let mut last_path = initial_path;
         let mut last_tick = Instant::now();
         let mut ticker =
             tokio::time::interval_at((last_tick + STATS_INTERVAL).into(), STATS_INTERVAL);
@@ -759,6 +789,24 @@ async fn run_single_connection(
                 debug!("Control channel full while queuing ReceiverStats");
             }
 
+            let path = selected_connection_path(&stats_conn);
+            if path != last_path {
+                if path.is_degraded() {
+                    warn!(
+                        "Connection path changed: {} -> {}",
+                        last_path.label(),
+                        path.label()
+                    );
+                } else {
+                    info!(
+                        "Connection path changed: {} -> {}",
+                        last_path.label(),
+                        path.label()
+                    );
+                }
+                last_path = path.clone();
+            }
+
             let codec = *stats_codec.lock().await;
             if stats_event_tx
                 .send(ClientEvent::Stats {
@@ -771,6 +819,7 @@ async fn run_single_connection(
                     viewer_count: stats_viewers.load(Ordering::Relaxed),
                     active_codec: codec,
                     decoded_fps: fps,
+                    path,
                 })
                 .await
                 .is_err()

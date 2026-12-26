@@ -216,6 +216,8 @@ enum WsServerMsg {
         viewer_count: u16,
         active_codec: Option<&'static str>,
         decoded_fps: u16,
+        path_kind: &'static str,
+        path_label: String,
     },
     Error {
         message: String,
@@ -327,6 +329,7 @@ fn event_to_ws_msg(ev: ClientEvent) -> WsServerMsg {
             viewer_count,
             active_codec,
             decoded_fps,
+            path,
         } => WsServerMsg::Stats {
             rtt_ms,
             loss_pct,
@@ -337,6 +340,8 @@ fn event_to_ws_msg(ev: ClientEvent) -> WsServerMsg {
             viewer_count,
             active_codec: active_codec.map(|c| c.display_name()),
             decoded_fps,
+            path_kind: path.kind(),
+            path_label: path.label(),
         },
         ClientEvent::Error(message) => WsServerMsg::Error { message },
     }
@@ -546,6 +551,47 @@ mod tests {
         h.insert(header::HOST, "evil.example:4321".parse().unwrap());
         h.insert(header::ORIGIN, "http://evil.example:4321".parse().unwrap());
         assert!(!p.validate_ws_origin(&h));
+    }
+
+    #[test]
+    fn stats_event_serializes_connection_path_fields() {
+        use qs_proto::ConnectionPath;
+        let cases = [
+            (
+                ConnectionPath::Direct("192.168.1.5:51234".into()),
+                "direct",
+                "Direct (192.168.1.5:51234)",
+            ),
+            (
+                ConnectionPath::Relay("use1-1.relay.n0.iroh.link".into()),
+                "relay",
+                "Relay (use1-1.relay.n0.iroh.link)",
+            ),
+            (
+                ConnectionPath::Custom("id:42".into()),
+                "custom",
+                "Custom (id:42)",
+            ),
+            (ConnectionPath::Unknown, "unknown", "Unknown"),
+        ];
+        for (path, expected_kind, expected_label) in cases {
+            let msg = event_to_ws_msg(ClientEvent::Stats {
+                rtt_ms: Some(1),
+                loss_pct: 0.0,
+                jitter_ms: 2,
+                recv_kbps: 1000,
+                host_bitrate_kbps: 2000,
+                dropped_frames: 0,
+                viewer_count: 1,
+                active_codec: Some(VideoCodec::Av1),
+                decoded_fps: 60,
+                path,
+            });
+            let json: serde_json::Value = serde_json::to_value(msg).unwrap();
+            assert_eq!(json["type"], "stats");
+            assert_eq!(json["path_kind"], expected_kind);
+            assert_eq!(json["path_label"], expected_label);
+        }
     }
 
     #[test]

@@ -20,7 +20,10 @@ use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::audio_pw::{AudioSelection, AudioTargetSpec};
-use crate::config::{MAX_AV1_HEIGHT, MAX_AV1_WIDTH, MAX_H264_DIM, OpusFrameMs};
+use crate::config::{
+    MAX_AUDIO_BITRATE_BPS, MAX_AV1_HEIGHT, MAX_AV1_WIDTH, MAX_H264_DIM, MIN_AUDIO_BITRATE_BPS,
+    OpusFrameMs,
+};
 
 const PIPELINE_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -654,10 +657,15 @@ pub fn make_pipewire_audio_src_for_target(
     gst::init().context("failed to initialize GStreamer")?;
     let mut props = gst::Structure::builder("props")
         .field("node.name", capture_node_name)
-        .field("media.name", "QuicStreamer Audio Capture");
+        .field("media.name", "QuicStreamer Audio Capture")
+        .field("media.type", "Audio")
+        .field("media.category", "Capture")
+        .field("media.role", "Music")
+        .field("node.latency", "512/48000");
     let mut builder = gst::ElementFactory::make("pipewiresrc")
         .property("do-timestamp", true)
-        .property("autoconnect", true);
+        .property("autoconnect", true)
+        .property("min-buffers", 8i32);
     match target {
         None => {
             props = props.field("stream.capture.sink", true);
@@ -697,6 +705,35 @@ pub fn make_pipewire_audio_src(
     }
 }
 
+pub fn make_opus_enc(bitrate_bps: u32, frame_ms: OpusFrameMs) -> Result<gst::Element> {
+    gst::init().context("failed to initialize GStreamer")?;
+    let clamped_br = bitrate_bps.clamp(MIN_AUDIO_BITRATE_BPS, MAX_AUDIO_BITRATE_BPS) as i32;
+    gst::ElementFactory::make("opusenc")
+        .property("bitrate", clamped_br)
+        .property_from_str("frame-size", frame_ms.gst_nick())
+        .property("inband-fec", true)
+        .property("packet-loss-percentage", 5i32)
+        .property_from_str("audio-type", "generic")
+        .property("perfect-timestamp", true)
+        .property("tolerance", 200_000_000i64)
+        .build()
+        .context("failed to create opusenc")
+}
+
+pub fn make_audio_mixer(frame_ms: OpusFrameMs) -> Result<gst::Element> {
+    gst::init().context("failed to initialize GStreamer")?;
+    gst::ElementFactory::make("audiomixer")
+        .property("force-live", true)
+        .property("latency", 40_000_000u64)
+        .property("ignore-inactive-pads", true)
+        .property(
+            "output-buffer-duration",
+            u64::from(frame_ms.as_u16()) * 1_000_000u64,
+        )
+        .build()
+        .context("failed to create audiomixer")
+}
+
 impl AudioPipeline {
     pub fn from_pipewire(
         capture_node_name: &str,
@@ -719,7 +756,10 @@ impl AudioPipeline {
                     } else {
                         format!("{capture_node_name}-{idx}")
                     };
-                    srcs.push(make_pipewire_audio_src_for_target(&node_name, Some(target))?);
+                    srcs.push(make_pipewire_audio_src_for_target(
+                        &node_name,
+                        Some(target),
+                    )?);
                 }
                 Self::build_with_sources(srcs, bitrate_bps, frame_ms, tx, event_tx)
             }
@@ -761,15 +801,8 @@ impl AudioPipeline {
             .field("rate", 48_000i32)
             .field("channels", 2i32)
             .build();
-        let clamped_br = bitrate_bps.clamp(4_000, 650_000) as i32;
-        let opusenc = gst::ElementFactory::make("opusenc")
-            .property("bitrate", clamped_br)
-            .property_from_str("frame-size", frame_ms.gst_nick())
-            .property("inband-fec", true)
-            .property("packet-loss-percentage", 5i32)
-            .property_from_str("audio-type", "generic")
-            .build()
-            .context("failed to create opusenc")?;
+        let opusenc = make_opus_enc(bitrate_bps, frame_ms)?;
+        let clamped_br = opusenc.property::<i32>("bitrate");
         let appsink = AppSink::builder()
             .name("audio_sink")
             .sync(false)
@@ -818,12 +851,7 @@ impl AudioPipeline {
             ])
             .context("failed to link audio pipeline elements")?;
         } else {
-            let mixer = gst::ElementFactory::make("audiomixer")
-                .property("latency", 40_000_000u64)
-                .property("ignore-inactive-pads", true)
-                .property("output-buffer-duration", u64::from(frame_ms.as_u16()) * 1_000_000u64)
-                .build()
-                .context("failed to create audiomixer")?;
+            let mixer = make_audio_mixer(frame_ms)?;
             let out_convert = gst::ElementFactory::make("audioconvert")
                 .build()
                 .context("failed to create mixer audioconvert")?;
@@ -833,7 +861,13 @@ impl AudioPipeline {
                 .context("failed to create mixer audio capsfilter")?;
 
             pipeline
-                .add_many([&mixer, &out_convert, &out_caps, &opusenc, appsink.upcast_ref()])
+                .add_many([
+                    &mixer,
+                    &out_convert,
+                    &out_caps,
+                    &opusenc,
+                    appsink.upcast_ref(),
+                ])
                 .context("failed to add mixer audio elements")?;
             gst::Element::link_many([
                 &mixer,
@@ -979,9 +1013,20 @@ mod tests {
         let def =
             make_pipewire_audio_src("qs-test-def", &AudioSelection::DefaultSinkMonitor).unwrap();
         assert!(def.property::<bool>("autoconnect"));
+        assert_eq!(def.property::<i32>("min-buffers"), 8);
         assert!(def.property::<Option<String>>("target-object").is_none());
         let def_props = def.property::<gst::Structure>("stream-properties");
         assert!(def_props.get::<bool>("stream.capture.sink").unwrap());
+        assert_eq!(def_props.get::<String>("media.type").unwrap(), "Audio");
+        assert_eq!(
+            def_props.get::<String>("media.category").unwrap(),
+            "Capture"
+        );
+        assert_eq!(def_props.get::<String>("media.role").unwrap(), "Music");
+        assert_eq!(
+            def_props.get::<String>("node.latency").unwrap(),
+            "512/48000"
+        );
         assert!(def_props.get::<bool>("node.dont-fallback").is_err());
 
         let sink = make_pipewire_audio_src(
@@ -1021,7 +1066,9 @@ mod tests {
         assert!(app_props.get::<bool>("node.dont-fallback").unwrap());
 
         assert!(make_pipewire_audio_src("qs-test-off", &AudioSelection::Disabled).is_err());
-        assert!(make_pipewire_audio_src("qs-test-empty", &AudioSelection::Targets(vec![])).is_err());
+        assert!(
+            make_pipewire_audio_src("qs-test-empty", &AudioSelection::Targets(vec![])).is_err()
+        );
         assert!(
             make_pipewire_audio_src(
                 "qs-test-multi",
@@ -1040,6 +1087,32 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn audio_encoder_and_mixer_set_expected_properties() {
+        let enc = make_opus_enc(128_000, OpusFrameMs::Ms20).unwrap();
+        assert!(enc.property::<bool>("perfect-timestamp"));
+        assert_eq!(enc.property::<i64>("tolerance"), 200_000_000);
+        assert_eq!(enc.property::<i32>("bitrate"), 128_000);
+        assert_eq!(
+            make_opus_enc(0, OpusFrameMs::Ms20)
+                .unwrap()
+                .property::<i32>("bitrate"),
+            MIN_AUDIO_BITRATE_BPS as i32
+        );
+        assert_eq!(
+            make_opus_enc(1_000_000, OpusFrameMs::Ms20)
+                .unwrap()
+                .property::<i32>("bitrate"),
+            MAX_AUDIO_BITRATE_BPS as i32
+        );
+
+        let mixer = make_audio_mixer(OpusFrameMs::Ms20).unwrap();
+        assert!(mixer.property::<bool>("force-live"));
+        assert!(mixer.property::<bool>("ignore-inactive-pads"));
+        assert_eq!(mixer.property::<u64>("latency"), 40_000_000);
+        assert_eq!(mixer.property::<u64>("output-buffer-duration"), 20_000_000);
     }
 
     #[test]

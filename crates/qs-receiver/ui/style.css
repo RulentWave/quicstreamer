@@ -233,6 +233,10 @@ button.primary:hover {
   z-index: 15;
 }
 
+.audio-unlock.error {
+  background: var(--err);
+}
+
 .stats-hud {
   position: absolute;
   top: 14px;
@@ -258,6 +262,18 @@ button.primary:hover {
 
 .stats-hud span {
   color: var(--muted);
+}
+
+.stats-hud .full-row {
+  grid-column: 1 / -1;
+}
+
+.path-direct {
+  color: var(--ok);
+}
+
+.path-relay {
+  color: var(--warn);
 }
 
 .hidden {

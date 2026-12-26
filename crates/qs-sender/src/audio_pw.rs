@@ -97,7 +97,12 @@ impl AudioSelection {
         if nodes.is_empty() {
             Self::Disabled
         } else {
-            Self::Targets(nodes.iter().map(|n| AudioTargetSpec::from_node(n)).collect())
+            Self::Targets(
+                nodes
+                    .iter()
+                    .map(|n| AudioTargetSpec::from_node(n))
+                    .collect(),
+            )
         }
     }
 }
@@ -423,10 +428,7 @@ mod tests {
         );
         // Multi-target resolution preserves order, deduplicates, and reports missing query.
         assert_eq!(
-            resolve_audio_targets(
-                &nodes,
-                &["54".into(), "pengvin-game".into(), "913".into()]
-            ),
+            resolve_audio_targets(&nodes, &["54".into(), "pengvin-game".into(), "913".into()]),
             Ok(AudioSelection::Targets(vec![
                 AudioTargetSpec {
                     target_object: "alsa_output.headset".into(),

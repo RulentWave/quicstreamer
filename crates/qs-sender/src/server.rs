@@ -12,9 +12,9 @@ use iroh::{
     endpoint::{Connection, QuicTransportConfig, presets},
 };
 use qs_proto::{
-    ALPN, AbrConfig, AbrController, AudioConfig, ClientControl, CodecNegotiator, MEDIA_HEADER_LEN,
-    MediaKind, PliThrottler, ServerControl, SessionTicket, SessionToken, VideoCodec, VideoConfig,
-    ViewerNetStats, fragment_frame, read_control_msg, write_control_msg,
+    ALPN, AbrConfig, AbrController, AudioConfig, ClientControl, CodecNegotiator, ConnectionPath,
+    MEDIA_HEADER_LEN, MediaKind, PliThrottler, ServerControl, SessionTicket, SessionToken,
+    VideoCodec, VideoConfig, ViewerNetStats, fragment_frame, read_control_msg, write_control_msg,
 };
 use rand::RngCore;
 use tokio::sync::{Mutex, Semaphore, mpsc, watch};
@@ -76,6 +76,31 @@ struct ViewerHandle {
     audio_cfg_tx: watch::Sender<Option<AudioConfig>>,
     stats_tx: watch::Sender<Option<ServerControl>>,
     pong_tx: mpsc::Sender<ServerControl>,
+    last_path: ConnectionPath,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewerPathInfo {
+    pub id: u32,
+    pub name: Option<String>,
+    pub path: ConnectionPath,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerStatusSnapshot {
+    pub bitrate_kbps: u32,
+    pub codec_state: CodecState,
+    pub viewers: Vec<ViewerPathInfo>,
+}
+
+pub fn selected_connection_path(conn: &Connection) -> ConnectionPath {
+    let paths = conn.paths();
+    ConnectionPath::select_from(
+        paths
+            .iter()
+            .filter(|p| p.is_selected())
+            .map(|p| (true, p.remote_addr().clone())),
+    )
 }
 
 struct ServerShared {
@@ -352,6 +377,26 @@ impl BroadcastServer {
                             let _ = abr_shared.bitrate_tx.send(kbps);
                         }
                         if !st.viewers.is_empty() {
+                            for (&id, v) in st.viewers.iter_mut() {
+                                let cur = selected_connection_path(&v.conn);
+                                if cur != v.last_path {
+                                    let vname = v.name.as_deref().unwrap_or("anonymous");
+                                    if cur.is_degraded() {
+                                        warn!(
+                                            "Viewer #{id} ({vname}) path changed: {} -> {}",
+                                            v.last_path.label(),
+                                            cur.label()
+                                        );
+                                    } else {
+                                        info!(
+                                            "Viewer #{id} ({vname}) path changed: {} -> {}",
+                                            v.last_path.label(),
+                                            cur.label()
+                                        );
+                                    }
+                                    v.last_path = cur;
+                                }
+                            }
                             let viewer_count = u16::try_from(st.viewers.len()).unwrap_or(u16::MAX);
                             let msg = ServerControl::HostStats {
                                 active_bitrate_kbps: st.abr.current_kbps(),
@@ -500,6 +545,32 @@ impl BroadcastServer {
         )
     }
 
+    pub async fn status_snapshot(&self) -> ServerStatusSnapshot {
+        let st = self.shared.state.lock().await;
+        let mut viewers: Vec<ViewerPathInfo> = st
+            .viewers
+            .iter()
+            .map(|(&id, v)| ViewerPathInfo {
+                id,
+                name: v.name.clone(),
+                path: selected_connection_path(&v.conn),
+            })
+            .collect();
+        viewers.sort_by_key(|info| info.id);
+        ServerStatusSnapshot {
+            bitrate_kbps: st.abr.current_kbps(),
+            codec_state: CodecState {
+                codec: st.active_codec,
+                generation: st.codec_generation,
+            },
+            viewers,
+        }
+    }
+
+    pub async fn viewer_paths(&self) -> Vec<ViewerPathInfo> {
+        self.status_snapshot().await.viewers
+    }
+
     pub async fn shutdown(mut self) {
         self.stopped = true;
         let _ = self.cancel_tx.send(true);
@@ -599,6 +670,7 @@ async fn handle_viewer_connection(
             let (video_cfg_tx, video_cfg_rx) = watch::channel(st.active_video.clone());
             let (audio_cfg_tx, audio_cfg_rx) = watch::channel(st.active_audio.clone());
             let (stats_tx, stats_rx) = watch::channel(None);
+            let initial_path = selected_connection_path(&conn);
 
             st.viewers.insert(
                 viewer_id,
@@ -610,6 +682,7 @@ async fn handle_viewer_connection(
                     audio_cfg_tx,
                     stats_tx,
                     pong_tx,
+                    last_path: initial_path.clone(),
                 },
             );
 
@@ -622,11 +695,24 @@ async fn handle_viewer_connection(
                 active_audio: st.active_audio.clone(),
                 viewer_count,
             };
+            let vname = viewer_name.as_deref().unwrap_or("anonymous");
             info!(
-                "Viewer #{viewer_id} ({}) joined ({viewer_count} total, codec {:?})",
-                viewer_name.as_deref().unwrap_or("anonymous"),
-                st.active_codec
+                "Viewer #{viewer_id} ({vname}) joined ({viewer_count} total, codec {:?}, path {})",
+                st.active_codec,
+                initial_path.label()
             );
+            match &initial_path {
+                ConnectionPath::Relay(_) => {
+                    warn!(
+                        "Viewer #{viewer_id} ({vname}) is connected via {} (direct hole-punching may upgrade or may be rate-limited)",
+                        initial_path.label()
+                    );
+                }
+                ConnectionPath::Unknown => {
+                    warn!("Viewer #{viewer_id} ({vname}) has no selected transport path yet");
+                }
+                ConnectionPath::Direct(_) | ConnectionPath::Custom(_) => {}
+            }
             Ok((
                 viewer_id,
                 welcome,

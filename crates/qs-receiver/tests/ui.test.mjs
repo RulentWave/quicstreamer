@@ -37,6 +37,11 @@ function loadPlayerHelpers() {
   const code = fs.readFileSync(path.join(uiDir, "player.js"), "utf8");
   const ctx = vm.createContext({
     Float32Array,
+    Int16Array,
+    Int32Array,
+    Uint8Array,
+    ArrayBuffer,
+    DataView,
     URLSearchParams,
     Math,
   });
@@ -232,16 +237,20 @@ async function flushMicrotasks(n = 12) {
 function createPlayerBrowserHarness({
   onAudioConfigure,
   onAddModule,
+  onAudioDecoderCreated,
+  initialAudioCtxState = "running",
 }) {
   const code = fs.readFileSync(path.join(uiDir, "player.js"), "utf8");
   const elements = new Map();
   function getEl(id) {
     if (!elements.has(id)) {
       const classes = new Set();
+      const listeners = new Map();
       elements.set(id, {
         id,
         value: id === "volume-slider" ? "1.0" : "",
         textContent: "",
+        title: "",
         disabled: false,
         className: "",
         classList: {
@@ -250,7 +259,13 @@ function createPlayerBrowserHarness({
           toggle: (c) => (classes.has(c) ? classes.delete(c) : classes.add(c)),
           contains: (c) => classes.has(c),
         },
-        addEventListener: () => {},
+        addEventListener: (ev, fn) => {
+          listeners.set(ev, fn);
+        },
+        click: () => {
+          const fn = listeners.get("click");
+          if (fn) fn();
+        },
         getContext: () => ({ drawImage: () => {} }),
         requestFullscreen: async () => {},
       });
@@ -280,7 +295,7 @@ function createPlayerBrowserHarness({
   class FakeAudioContext {
     constructor(opts) {
       this.sampleRate = opts.sampleRate;
-      this.state = "running";
+      this.state = initialAudioCtxState;
       this.onstatechange = null;
       this.destination = { id: "dest" };
       this.audioWorklet = {
@@ -310,8 +325,9 @@ function createPlayerBrowserHarness({
     static async isConfigSupported() {
       return { supported: true };
     }
-    constructor() {
+    constructor(init) {
       this.state = "unconfigured";
+      if (onAudioDecoderCreated) onAudioDecoderCreated(this, init);
     }
     configure(cfg) {
       audioConfigureCalls.push(cfg);
@@ -394,6 +410,7 @@ function createPlayerBrowserHarness({
 
   return {
     getWs: () => wsInstance,
+    getEl,
     audioCtxCreated,
     audioConfigureCalls,
     timers,
@@ -624,4 +641,471 @@ test("ensureAudioPipeline replays re-enable arriving while cancelled init promis
 
   assert.equal(h.audioConfigureCalls.length, 1);
   assert.equal(h.audioConfigureCalls[0].sampleRate, 44100);
+});
+
+test("player.js consumeAudioData tries f32-planar first and falls back to native s16/s16-planar/f32", () => {
+  const { consumeAudioData } = loadPlayerHelpers();
+
+  // Case 1: s16 AudioData where f32-planar conversion IS supported -> must request f32-planar first.
+  const calls1 = [];
+  let posted1 = null;
+  const s16Ok = {
+    format: "s16",
+    numberOfChannels: 2,
+    numberOfFrames: 4,
+    sampleRate: 48000,
+    copyTo: (dst, opts) => {
+      calls1.push(opts.format);
+      dst.fill(opts.planeIndex === 0 ? 0.25 : -0.5);
+    },
+    close: () => {},
+  };
+  consumeAudioData(s16Ok, (l, r, sr) => { posted1 = { l, r, sr }; });
+  assert.deepEqual(calls1, ["f32-planar", "f32-planar"]);
+  assert.equal(posted1.sr, 48000);
+  assert.equal(posted1.l[0], 0.25);
+  assert.equal(posted1.r[0], -0.5);
+
+  // Case 2: s16 AudioData where f32-planar conversion throws -> fallback to native interleaved s16.
+  const calls2 = [];
+  let closed2 = 0;
+  let posted2 = null;
+  const s16Fallback = {
+    format: "s16",
+    numberOfChannels: 2,
+    numberOfFrames: 2,
+    sampleRate: 48000,
+    copyTo: (dst, opts) => {
+      calls2.push(opts.format);
+      if (opts.format === "f32-planar") throw new Error("NotSupportedError");
+      dst[0] = 16384;
+      dst[1] = -16384;
+      dst[2] = 0;
+      dst[3] = 32767;
+    },
+    close: () => { closed2 += 1; },
+  };
+  consumeAudioData(s16Fallback, (l, r, sr) => { posted2 = { l, r, sr }; });
+  assert.deepEqual(calls2, ["f32-planar", "s16"]);
+  assert.equal(closed2, 1);
+  assert.equal(posted2.sr, 48000);
+  assert.ok(Math.abs(posted2.l[0] - 0.5) < 1e-4);
+  assert.ok(Math.abs(posted2.r[0] + 0.5) < 1e-4);
+  assert.equal(posted2.l[1], 0);
+  assert.ok(Math.abs(posted2.r[1] - 32767 / 32768) < 1e-4);
+
+  // Case 3: s16-planar fallback.
+  let posted3 = null;
+  const s16PlanarFallback = {
+    format: "s16-planar",
+    numberOfChannels: 2,
+    numberOfFrames: 2,
+    sampleRate: 44100,
+    copyTo: (dst, opts) => {
+      if (opts.format === "f32-planar") throw new Error("NotSupportedError");
+      assert.equal(opts.format, "s16-planar");
+      dst[0] = opts.planeIndex === 0 ? 8192 : -8192;
+      dst[1] = opts.planeIndex === 0 ? -16384 : 16384;
+    },
+    close: () => {},
+  };
+  consumeAudioData(s16PlanarFallback, (l, r, sr) => { posted3 = { l, r, sr }; });
+  assert.equal(posted3.sr, 44100);
+  assert.ok(Math.abs(posted3.l[0] - 0.25) < 1e-4);
+  assert.ok(Math.abs(posted3.r[0] + 0.25) < 1e-4);
+
+  // Case 4: interleaved f32 fallback.
+  let posted4 = null;
+  const f32Fallback = {
+    format: "f32",
+    numberOfChannels: 2,
+    numberOfFrames: 2,
+    sampleRate: 48000,
+    copyTo: (dst, opts) => {
+      if (opts.format === "f32-planar") throw new Error("NotSupportedError");
+      assert.equal(opts.format, "f32");
+      dst[0] = 0.75;
+      dst[1] = -0.25;
+      dst[2] = -0.5;
+      dst[3] = 0.5;
+    },
+    close: () => {},
+  };
+  consumeAudioData(f32Fallback, (l, r) => { posted4 = { l, r }; });
+  assert.equal(posted4.l[0], 0.75);
+  assert.equal(posted4.r[0], -0.25);
+  assert.equal(posted4.l[1], -0.5);
+  assert.equal(posted4.r[1], 0.5);
+});
+
+test("player.js buildOpusHead emits valid 19-byte RFC 7845 OpusHead header", () => {
+  const { buildOpusHead } = loadPlayerHelpers();
+  const head = buildOpusHead(48000, 2);
+  assert.equal(head.byteLength, 19);
+  const magic = String.fromCharCode(...head.slice(0, 8));
+  assert.equal(magic, "OpusHead");
+  const dv = new DataView(head.buffer, head.byteOffset, head.byteLength);
+  assert.equal(dv.getUint8(8), 1); // version
+  assert.equal(dv.getUint8(9), 2); // channels
+  assert.equal(dv.getUint16(10, true), 0); // pre-skip
+  assert.equal(dv.getUint32(12, true), 48000); // sampleRate LE
+  assert.equal(dv.getInt16(16, true), 0); // output gain
+  assert.equal(dv.getUint8(18), 0); // mapping family
+});
+
+test("PcmRingProcessor resamples mismatched input sampleRate and emits periodic stats", () => {
+  // 48000 Hz input -> 44100 Hz worklet
+  const Proc44 = loadWorkletClass(44100);
+  const p44 = new Proc44();
+  const stats44 = [];
+  p44.port.postMessage = (msg) => stats44.push(msg);
+
+  const outL = new Float32Array(128);
+  const outR = new Float32Array(128);
+  // Push 50x 20ms frames at 48kHz (1 second) and drain ~1s at 44.1kHz.
+  for (let frame = 0; frame < 50; frame++) {
+    const ch = new Float32Array(960);
+    for (let i = 0; i < 960; i++) {
+      ch[i] = Math.sin((2 * Math.PI * 440 * (frame * 960 + i)) / 48000);
+    }
+    p44.port.onmessage({ data: { type: "push", left: ch, right: ch, sampleRate: 48000 } });
+    // Drain ~882 samples (approx 7 quanta of 128 samples).
+    for (let q = 0; q < 7; q++) {
+      p44.process([], [[outL, outR]]);
+    }
+  }
+  assert.equal(p44.overflows, 0);
+  assert.equal(p44.trims, 0);
+  assert.equal(p44.underruns, 0);
+  assert.ok(stats44.length >= 1, "worklet should emit periodic stats");
+  const last44 = stats44[stats44.length - 1];
+  assert.equal(last44.type, "stats");
+  assert.equal(last44.sampleRate, 44100);
+  assert.equal(last44.inputSampleRate, 48000);
+  assert.ok(last44.bufferedMs > 0 && last44.bufferedMs < 140);
+
+  // 48000 Hz input -> 96000 Hz worklet
+  const Proc96 = loadWorkletClass(96000);
+  const p96 = new Proc96();
+  const out96L = new Float32Array(128);
+  const out96R = new Float32Array(128);
+  for (let frame = 0; frame < 50; frame++) {
+    const ch = new Float32Array(960);
+    for (let i = 0; i < 960; i++) {
+      ch[i] = Math.sin((2 * Math.PI * 440 * (frame * 960 + i)) / 48000);
+    }
+    p96.port.onmessage({ data: { type: "push", left: ch, right: ch, sampleRate: 48000 } });
+    // Drain ~1920 samples (15 quanta of 128 samples).
+    for (let q = 0; q < 15; q++) {
+      p96.process([], [[out96L, out96R]]);
+    }
+  }
+  assert.equal(p96.overflows, 0);
+  assert.equal(p96.trims, 0);
+  assert.equal(p96.underruns, 0);
+});
+
+test("player.js consumeAudioData handles full 8-format x mono/stereo matrix and unknown format rethrow", () => {
+  const { consumeAudioData } = loadPlayerHelpers();
+  const formats = [
+    { fmt: "f32", planar: false, vals: [0.5, -0.5] },
+    { fmt: "f32-planar", planar: true, vals: [0.5, -0.5] },
+    { fmt: "s16", planar: false, vals: [16384, -16384] },
+    { fmt: "s16-planar", planar: true, vals: [16384, -16384] },
+    { fmt: "s32", planar: false, vals: [1073741824, -1073741824] },
+    { fmt: "s32-planar", planar: true, vals: [1073741824, -1073741824] },
+    { fmt: "u8", planar: false, vals: [192, 64] },
+    { fmt: "u8-planar", planar: true, vals: [192, 64] },
+  ];
+
+  for (const { fmt, planar, vals } of formats) {
+    for (const chCount of [1, 2]) {
+      let posted = null;
+      let closed = 0;
+      const ad = {
+        format: fmt,
+        numberOfChannels: chCount,
+        numberOfFrames: 2,
+        sampleRate: 48000,
+        copyTo: (dst, opts) => {
+          if (fmt !== "f32-planar" && opts.format === "f32-planar") {
+            throw new Error("NotSupportedError");
+          }
+          assert.equal(opts.format, fmt);
+          if (planar) {
+            dst[0] = opts.planeIndex === 0 ? vals[0] : vals[1];
+            dst[1] = opts.planeIndex === 0 ? vals[0] : vals[1];
+          } else {
+            for (let f = 0; f < 2; f++) {
+              dst[f * chCount] = vals[0];
+              if (chCount > 1) dst[f * chCount + 1] = vals[1];
+            }
+          }
+        },
+        close: () => {
+          closed += 1;
+        },
+      };
+      consumeAudioData(ad, (l, r, sr) => {
+        posted = { l, r, sr };
+      });
+      assert.equal(closed, 1, `${fmt} ch=${chCount} must close`);
+      assert.equal(posted.sr, 48000);
+      assert.ok(Math.abs(posted.l[0] - 0.5) < 1e-3, `${fmt} ch=${chCount} left=${posted.l[0]}`);
+      const expectedR = chCount === 1 ? 0.5 : -0.5;
+      assert.ok(
+        Math.abs(posted.r[0] - expectedR) < 1e-3,
+        `${fmt} ch=${chCount} right=${posted.r[0]}`
+      );
+    }
+  }
+
+  // Unknown native format must rethrow and still call close().
+  let unknownClosed = 0;
+  assert.throws(() =>
+    consumeAudioData(
+      {
+        format: "bogus",
+        numberOfChannels: 2,
+        numberOfFrames: 2,
+        sampleRate: 48000,
+        copyTo: () => {
+          throw new Error("NotSupportedError");
+        },
+        close: () => {
+          unknownClosed += 1;
+        },
+      },
+      () => {}
+    )
+  );
+  assert.equal(unknownClosed, 1);
+});
+
+test("PcmRingProcessor guards invalid sampleRate, handles edge chunks, fade-in, reset, and stats counters", () => {
+  // Invalid global sampleRate falls back to 48000 without throwing RangeError.
+  for (const bad of [Infinity, NaN, 0, -48000]) {
+    const ProcBad = loadWorkletClass(bad);
+    const pb = new ProcBad();
+    assert.equal(pb.sampleRate, 48000);
+  }
+
+  const Proc = loadWorkletClass(48000);
+  const p = new Proc();
+  const stats = [];
+  // Initially no postMessage — maybePostStats must not throw.
+  p.maybePostStats(p.statsInterval);
+
+  p.port.postMessage = (msg) => stats.push(msg);
+
+  // Invalid msg.sampleRate falls back cleanly to this.sampleRate.
+  p.port.onmessage({
+    data: { type: "push", left: new Float32Array(10).fill(1), sampleRate: Infinity },
+  });
+  assert.equal(p.inputSampleRate, 48000);
+  assert.equal(p.buffered, 10);
+
+  // Empty and 1-sample chunks do not corrupt state during resampling.
+  p.port.onmessage({ data: { type: "reset" } });
+  p.port.onmessage({
+    data: { type: "push", left: new Float32Array(0), sampleRate: 44100 },
+  });
+  assert.equal(p.buffered, 0);
+  p.port.onmessage({
+    data: { type: "push", left: new Float32Array([0.5]), sampleRate: 44100 },
+  });
+  assert.equal(p.hasPrev, true);
+
+  // Cross-chunk linear interpolation accuracy (idx < 0 boundary):
+  p.port.onmessage({ data: { type: "reset" } });
+  p.port.onmessage({
+    data: { type: "push", left: new Float32Array([0.0, 1.0]), sampleRate: 24000 },
+  });
+  // step = 0.5 -> samples at 0, 0.5 -> [0.0, 0.5], resamplePhase = 1.0 - 2 = -1.0
+  assert.equal(p.buffered, 2);
+  assert.ok(Math.abs(p.left[0] - 0.0) < 1e-6);
+  assert.ok(Math.abs(p.left[1] - 0.5) < 1e-6);
+  p.port.onmessage({
+    data: { type: "push", left: new Float32Array([2.0, 3.0]), sampleRate: 24000 },
+  });
+  assert.ok(p.buffered > 2, "chunk boundary should continue interpolating cleanly");
+
+  // Fade-in ramp when starting playback and non-zero underrun/trim/overflow stats.
+  p.port.onmessage({ data: { type: "reset" } });
+  p.port.onmessage({
+    data: { type: "push", left: new Float32Array(3000).fill(1.0), right: new Float32Array(3000).fill(1.0) },
+  });
+  const outL = new Float32Array(128);
+  const outR = new Float32Array(128);
+  p.process([], [[outL, outR]]);
+  assert.ok(outL[0] > 0 && outL[0] < 0.1, "first sample should fade in from near zero");
+  assert.equal(outL[64], 1.0);
+
+  // Force overflow + trim.
+  p.port.onmessage({
+    data: { type: "push", left: new Float32Array(20000).fill(0.5), right: new Float32Array(20000).fill(0.5) },
+  });
+  assert.ok(p.overflows >= 1);
+  assert.ok(p.trims >= 1);
+
+  // Force underrun and emit stats.
+  p.buffered = 10;
+  p.process([], [[outL, outR]]);
+  assert.ok(p.underruns >= 1);
+  p.maybePostStats(p.statsInterval);
+  const last = stats[stats.length - 1];
+  assert.ok(last.underruns >= 1);
+  assert.ok(last.trims >= 1);
+  assert.ok(last.overflows >= 1);
+
+  // Reset clears all counters and resampler fields.
+  p.port.onmessage({ data: { type: "reset" } });
+  assert.equal(p.resamplePhase, 0);
+  assert.equal(p.hasPrev, false);
+  assert.equal(p.fadeInRemaining, 0);
+  assert.equal(p.underruns, 0);
+  assert.equal(p.trims, 0);
+  assert.equal(p.overflows, 0);
+  assert.equal(p.statsSamples, 0);
+});
+
+test("player.js audio error banner, dismiss, and status/path HUD sync", async () => {
+  const h = createPlayerBrowserHarness({
+    onAudioConfigure: () => {
+      throw new Error("boom");
+    },
+  });
+  await flushMicrotasks();
+  const ws = h.getWs();
+  const banner = h.getEl("audio-unlock-btn");
+  const stAudio = h.getEl("st-audio");
+  const stPath = h.getEl("st-path");
+  const badge = h.getEl("status-badge");
+
+  // Connected + relay path stats -> badge includes " · Relay" and #st-path uses .path-relay.
+  ws.onmessage({
+    data: JSON.stringify({ type: "status", state: "connected", message: "Connected (viewer #1)" }),
+  });
+  ws.onmessage({
+    data: JSON.stringify({
+      type: "stats",
+      rtt_ms: 5,
+      loss_pct: 0,
+      jitter_ms: 2,
+      recv_kbps: 5000,
+      host_bitrate_kbps: 6000,
+      dropped_frames: 0,
+      viewer_count: 1,
+      active_codec: "AV1",
+      decoded_fps: 60,
+      path_kind: "relay",
+      path_label: "Relay (use1-1.relay.n0.iroh.link)",
+    }),
+  });
+  assert.equal(badge.textContent, "Connected (viewer #1) · Relay");
+  assert.equal(stPath.textContent, "Relay (use1-1.relay.n0.iroh.link)");
+  assert.equal(stPath.className, "path-relay");
+
+  // Transitioning to reconnecting must clear #st-path immediately.
+  ws.onmessage({
+    data: JSON.stringify({ type: "status", state: "reconnecting", message: "Retrying..." }),
+  });
+  assert.equal(stPath.textContent, "—");
+  assert.equal(stPath.className, "");
+  assert.equal(badge.textContent, "Retrying...");
+
+  // 6th ensureAudioPipeline failure must show error banner with .error class & populate #st-audio.
+  await h.sendAudioConfig(48000, 2, true);
+  for (let i = 2; i <= 6; i++) {
+    await h.fireRetryTimers();
+  }
+  assert.equal(banner.classList.contains("hidden"), false);
+  assert.equal(banner.classList.contains("error"), true);
+  assert.match(banner.textContent, /Audio decoder failed: boom/);
+  assert.match(stAudio.textContent, /Audio decoder failed: boom/);
+
+  // Clicking error banner dismisses it.
+  banner.click();
+  assert.equal(banner.classList.contains("hidden"), true);
+  assert.equal(banner.classList.contains("error"), false);
+
+  // Switching to a new config key resets dismissed state and shows failure again after retries.
+  await h.sendAudioConfig(44100, 2, true);
+  for (let i = 2; i <= 6; i++) {
+    await h.fireRetryTimers();
+  }
+  assert.equal(banner.classList.contains("hidden"), false);
+  assert.equal(banner.classList.contains("error"), true);
+});
+
+test("player.js transient consumeAudioData error surfaces in HUD/banner and clears on recovery", async () => {
+  let outputCb = null;
+  const h = createPlayerBrowserHarness({
+    onAudioDecoderCreated: (_dec, init) => {
+      outputCb = init.output;
+    },
+  });
+  await flushMicrotasks();
+  await h.sendAudioConfig(48000, 2, true);
+  assert.ok(outputCb, "AudioDecoder output callback should be captured");
+
+  const banner = h.getEl("audio-unlock-btn");
+  const stAudio = h.getEl("st-audio");
+
+  // Emit throwing AudioData (unsupported format) while audioState === "configured".
+  let closedBad = 0;
+  outputCb({
+    format: "bogus",
+    numberOfChannels: 2,
+    numberOfFrames: 2,
+    sampleRate: 48000,
+    copyTo: () => {
+      throw new Error("copy unsupported");
+    },
+    close: () => {
+      closedBad += 1;
+    },
+  });
+  assert.equal(closedBad, 1);
+  assert.equal(banner.classList.contains("hidden"), false);
+  assert.equal(banner.classList.contains("error"), true);
+  assert.match(banner.textContent, /Audio decode error: copy unsupported/);
+  assert.match(stAudio.textContent, /Audio decode error: copy unsupported/);
+
+  // Emit valid AudioData -> clears transient error and hides banner.
+  outputCb({
+    format: "f32-planar",
+    numberOfChannels: 2,
+    numberOfFrames: 2,
+    sampleRate: 48000,
+    copyTo: (dst) => {
+      dst.fill(0.1);
+    },
+    close: () => {},
+  });
+  assert.equal(banner.classList.contains("hidden"), true);
+  assert.equal(banner.classList.contains("error"), false);
+  assert.doesNotMatch(stAudio.textContent, /Audio decode error/);
+});
+
+test("player.js dismissing error banner while AudioContext is suspended keeps banner hidden", async () => {
+  const h = createPlayerBrowserHarness({
+    initialAudioCtxState: "suspended",
+    onAudioConfigure: () => {
+      throw new Error("boom");
+    },
+  });
+  await flushMicrotasks();
+  const banner = h.getEl("audio-unlock-btn");
+  await h.sendAudioConfig(48000, 2, true);
+  for (let i = 2; i <= 6; i++) {
+    await h.fireRetryTimers();
+  }
+  assert.equal(banner.classList.contains("hidden"), false);
+  assert.equal(banner.classList.contains("error"), true);
+
+  // Dismissing terminal error must NOT fall back to "Click to enable audio".
+  banner.click();
+  assert.equal(banner.classList.contains("hidden"), true);
+  assert.equal(banner.classList.contains("error"), false);
 });
