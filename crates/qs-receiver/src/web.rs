@@ -45,7 +45,7 @@ impl LocalOriginPolicy {
     pub fn new(port: u16) -> Self {
         let csp_str = format!(
             "default-src 'none'; script-src 'self'; style-src 'self'; \
-             connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port} ws://[::1]:{port}; \
+             connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}; \
              img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
         );
         Self {

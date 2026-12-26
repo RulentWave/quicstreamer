@@ -70,17 +70,36 @@ quicstreamer-rx "qst1_..."
 
 Your default browser opens to a local WebCodecs player on `http://127.0.0.1:<port>/`. Multiple viewers can paste the same ticket simultaneously.
 
-## Testing
+## Testing & Automated QA
+
+Use the unified `Justfile` to run each QA tier locally (or run all tiers and generate a Markdown report under `target/qa-reports/latest.md`):
 
 ```bash
-# Pure-Rust protocol and receiver tests
-cargo test -p qs-proto -p qs-receiver
+# Fast CI-matching checks (fmt, clippy, check, unit/loopback/UI tests, receiver dep purity)
+just qa-fast
 
-# Verify qs-receiver has zero Linux/GStreamer/PipeWire/D-Bus deps
-cargo tree -p qs-receiver
+# Simulated network impairment (loss/reordering/duplication/bursts), ABR recovery, and Iroh loopback
+just qa-net
 
-# Full Linux build & tests (including VA-API AV1/H.264 + Opus + Iroh loopback tests)
-cargo test --workspace
+# Golden TestBackend TUI layout checks + real PTY interactive host tests
+just qa-tui
+
+# Auto-discovered local GPU / encoder capability matrix (VA-API dGPU/iGPU, Vulkan, CPU)
+just qa-gpu
+
+# One-time Playwright Chromium install (isolated under qa/browser/) + full-stack browser E2E
+just qa-browser-setup
+just qa-e2e
+
+# Run all tiers sequentially and write target/qa-reports/qa-<timestamp>.md (plus latest.md)
+just qa-all
+```
+
+For headless E2E or manual testing without triggering the Wayland ScreenCast portal or PipeWire, both binaries support local QA flags:
+
+```bash
+quicstreamer-host --synthetic --no-relays --ticket-file /tmp/qs.ticket --width 640 --height 360 --fps 30
+quicstreamer-rx "$(cat /tmp/qs.ticket)" --no-relays --no-open --port 0
 ```
 
 ## License

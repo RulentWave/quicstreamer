@@ -106,9 +106,9 @@ impl RateControlStrategy {
                 modes.iter().map(|(m, _)| *m).collect()
             }
             Self::SvtAv1 => vec![
-                RateControlMode::Cbr,
                 RateControlMode::Vbr,
                 RateControlMode::Cqp,
+                RateControlMode::Qvbr,
             ],
             Self::Fixed => vec![RateControlMode::Cbr],
         }

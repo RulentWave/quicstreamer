@@ -1,4 +1,7 @@
 /target
+/qa/browser/node_modules
+/qa/browser/test-results
+/qa/browser/playwright-report
 .DS_Store
 *.swp
 *.swo

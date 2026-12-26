@@ -363,19 +363,21 @@ struct SvtAv1RateProps {
 fn compute_svtav1_rate_props(mode: RateControlMode, bitrate_kbps: u32, qp: u32) -> SvtAv1RateProps {
     let br = bitrate_kbps.clamp(100, 100_000);
     match mode {
-        RateControlMode::Cbr => SvtAv1RateProps {
+        // SVT-AV1 v3.1.2 rejects CBR in random-access mode and rejects non-zero
+        // `max-bitrate` outside CRF mode, so target-bitrate VBR keeps `max-bitrate = 0`.
+        RateControlMode::Vbr | RateControlMode::Cbr => SvtAv1RateProps {
             target_bitrate: br,
-            max_bitrate: br,
+            max_bitrate: 0,
             crf: -1,
         },
-        RateControlMode::Vbr => SvtAv1RateProps {
-            target_bitrate: br,
-            max_bitrate: (br.saturating_mul(3) / 2).min(100_000),
-            crf: -1,
-        },
-        RateControlMode::Cqp | RateControlMode::Qvbr => SvtAv1RateProps {
+        RateControlMode::Cqp => SvtAv1RateProps {
             target_bitrate: 0,
             max_bitrate: 0,
+            crf: qp.clamp(1, 63) as i32,
+        },
+        RateControlMode::Qvbr => SvtAv1RateProps {
+            target_bitrate: 0,
+            max_bitrate: br,
             crf: qp.clamp(1, 63) as i32,
         },
     }
@@ -462,7 +464,10 @@ fn apply_bitrate_for_mode(
     }
     let clamped = kbps.clamp(100, 2_048_000);
     if info.rc_strategy == RateControlStrategy::SvtAv1 {
-        apply_svtav1_props(encoder, compute_svtav1_rate_props(mode, clamped, 35));
+        apply_svtav1_props(
+            encoder,
+            compute_svtav1_rate_props(mode, clamped, info.default_qp().unwrap_or(35)),
+        );
     } else if let Some(ref spec) = info.bitrate_spec {
         let raw = compute_bitrate_value(spec, clamped);
         set_int_or_uint_prop(encoder, spec.property, raw);
@@ -1204,13 +1209,23 @@ impl AudioPipeline {
         tx: mpsc::Sender<EncodedAudioFrame>,
         event_tx: mpsc::Sender<PipelineEvent>,
     ) -> Result<Self> {
+        Self::synthetic_with_generation(bitrate_bps, frame_ms, 1, tx, event_tx)
+    }
+
+    pub fn synthetic_with_generation(
+        bitrate_bps: u32,
+        frame_ms: OpusFrameMs,
+        generation: u64,
+        tx: mpsc::Sender<EncodedAudioFrame>,
+        event_tx: mpsc::Sender<PipelineEvent>,
+    ) -> Result<Self> {
         gst::init().context("failed to initialize GStreamer")?;
         let src = gst::ElementFactory::make("audiotestsrc")
             .property("is-live", true)
             .property("samplesperbuffer", 960i32)
             .build()
             .context("failed to create audiotestsrc")?;
-        Self::build_with_sources(vec![src], bitrate_bps, frame_ms, 1, tx, event_tx)
+        Self::build_with_sources(vec![src], bitrate_bps, frame_ms, generation, tx, event_tx)
     }
 
     fn build_with_sources(
@@ -1422,23 +1437,32 @@ mod tests {
     fn svtav1_rate_props_preserve_vbr_headroom_and_clamp_cap() {
         let cbr = compute_svtav1_rate_props(RateControlMode::Cbr, 8_000, 35);
         assert_eq!(cbr.target_bitrate, 8_000);
-        assert_eq!(cbr.max_bitrate, 8_000);
+        assert_eq!(cbr.max_bitrate, 0);
         assert_eq!(cbr.crf, -1);
 
         let vbr = compute_svtav1_rate_props(RateControlMode::Vbr, 8_000, 35);
         assert_eq!(vbr.target_bitrate, 8_000);
-        assert_eq!(vbr.max_bitrate, 12_000);
-        assert!(vbr.max_bitrate > vbr.target_bitrate);
+        assert_eq!(vbr.max_bitrate, 0);
         assert_eq!(vbr.crf, -1);
 
-        let vbr_cap = compute_svtav1_rate_props(RateControlMode::Vbr, 90_000, 35);
-        assert_eq!(vbr_cap.target_bitrate, 90_000);
-        assert_eq!(vbr_cap.max_bitrate, 100_000);
+        let vbr_cap = compute_svtav1_rate_props(RateControlMode::Vbr, 150_000, 35);
+        assert_eq!(vbr_cap.target_bitrate, 100_000);
+        assert_eq!(vbr_cap.max_bitrate, 0);
 
         let cqp = compute_svtav1_rate_props(RateControlMode::Cqp, 8_000, 28);
         assert_eq!(cqp.target_bitrate, 0);
         assert_eq!(cqp.max_bitrate, 0);
         assert_eq!(cqp.crf, 28);
+
+        let qvbr = compute_svtav1_rate_props(RateControlMode::Qvbr, 8_000, 28);
+        assert_eq!(qvbr.target_bitrate, 0);
+        assert_eq!(qvbr.max_bitrate, 8_000);
+        assert_eq!(qvbr.crf, 28);
+
+        let qvbr_cap = compute_svtav1_rate_props(RateControlMode::Qvbr, 150_000, 28);
+        assert_eq!(qvbr_cap.target_bitrate, 0);
+        assert_eq!(qvbr_cap.max_bitrate, 100_000);
+        assert_eq!(qvbr_cap.crf, 28);
     }
 
     #[test]

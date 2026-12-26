@@ -34,3 +34,6 @@ zbus.workspace = true
 
 [dev-dependencies]
 qs-receiver = { path = "../qs-receiver" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"

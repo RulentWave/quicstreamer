@@ -23,6 +23,9 @@ jobs:
         run: cargo test -p qs-proto -p qs-receiver
       - name: Test receiver UI helpers (Node)
         run: node --test crates/qs-receiver/tests/ui.test.mjs
+      - name: Check qs-receiver dependency purity (Linux)
+        if: runner.os == 'Linux'
+        run: "! cargo tree -p qs-receiver | grep -iE 'ratatui|crossterm|gstreamer|zbus|pipewire'"
       - name: Build release receiver
         run: cargo build --release -p qs-receiver
 

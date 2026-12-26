@@ -14,6 +14,7 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 mod linux_main {
     use std::io::{self, IsTerminal, Write};
+    use std::path::PathBuf;
     use std::process::Stdio;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -143,7 +144,7 @@ mod linux_main {
         /// Encoder speed/quality preset value (target-usage / preset / cpu-used).
         #[arg(long)]
         speed: Option<u32>,
-        /// Opus audio bitrate in kbps (config allows 4..=650; TUI steps/input use 32..=510).
+        /// Opus audio bitrate in kbps (4..=650).
         #[arg(long)]
         audio_bitrate: Option<u32>,
         /// PipeWire sink monitor, running app, or source (id, serial, name, or substring). Repeat to mix multiple streams.
@@ -155,6 +156,15 @@ mod linux_main {
         /// Disable audio (video only) without prompting.
         #[arg(long, conflicts_with_all = ["audio_target", "audio_default_sink"])]
         no_audio: bool,
+        /// Use synthetic videotestsrc + audiotestsrc instead of Portal/PipeWire (for automated QA).
+        #[arg(long)]
+        synthetic: bool,
+        /// Write the active session ticket (qst1_...) to this file once the host server starts.
+        #[arg(long)]
+        ticket_file: Option<PathBuf>,
+        /// Disable Iroh relay servers (direct/local loopback QA only).
+        #[arg(long)]
+        no_relays: bool,
         #[arg(long)]
         repick: bool,
         #[arg(long)]
@@ -667,9 +677,82 @@ mod linux_main {
         }
     }
 
+    enum CaptureSource {
+        Portal(ScreenCastSession),
+        Synthetic { width: u32, height: u32 },
+    }
+
+    impl CaptureSource {
+        fn dims(&self) -> (Option<u32>, Option<u32>) {
+            match self {
+                Self::Portal(p) => (p.width, p.height),
+                Self::Synthetic { width, height } => (Some(*width), Some(*height)),
+            }
+        }
+
+        fn restore_token(&self) -> Option<String> {
+            match self {
+                Self::Portal(p) => p.restore_token.clone(),
+                Self::Synthetic { .. } => None,
+            }
+        }
+
+        fn is_synthetic(&self) -> bool {
+            matches!(self, Self::Synthetic { .. })
+        }
+
+        fn label(&self) -> String {
+            match self {
+                Self::Portal(p) => format!("PipeWire node {}", p.node_id),
+                Self::Synthetic { width, height } => format!("synthetic {width}x{height}"),
+            }
+        }
+
+        fn start_video_pipeline(
+            &self,
+            params: VideoParams,
+            video_tx: mpsc::Sender<EncodedVideoFrame>,
+            pipe_ev_tx: mpsc::Sender<PipelineEvent>,
+            internal_pli: Arc<Notify>,
+        ) -> io::Result<VideoPipeline> {
+            match self {
+                Self::Portal(p) => p.clone_pw_fd().and_then(|fd| {
+                    VideoPipeline::from_pipewire(
+                        fd,
+                        p.node_id,
+                        params,
+                        video_tx,
+                        pipe_ev_tx,
+                        internal_pli,
+                    )
+                    .map_err(io::Error::other)
+                }),
+                Self::Synthetic { .. } => {
+                    VideoPipeline::synthetic(params, video_tx, pipe_ev_tx, internal_pli)
+                        .map_err(io::Error::other)
+                }
+            }
+        }
+
+        async fn wait_closed(&mut self) {
+            match self {
+                Self::Portal(p) => {
+                    let _ = (&mut p.closed_rx).await;
+                }
+                Self::Synthetic { .. } => std::future::pending::<()>().await,
+            }
+        }
+
+        async fn close(self) {
+            if let Self::Portal(p) = self {
+                p.close().await;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn make_video_params(
-        portal: &ScreenCastSession,
+        capture: &CaptureSource,
         codec: VideoCodec,
         codec_generation: u64,
         max_width: u32,
@@ -681,11 +764,12 @@ mod linux_main {
         qp: Option<u32>,
         speed_preset: Option<u32>,
     ) -> VideoParams {
+        let (src_width, src_height) = capture.dims();
         VideoParams {
             codec,
             codec_generation,
-            src_width: portal.width,
-            src_height: portal.height,
+            src_width,
+            src_height,
             max_width,
             max_height,
             fps,
@@ -704,20 +788,31 @@ mod linux_main {
         frame_ms: qs_sender::config::OpusFrameMs,
         audio_gen: u64,
         pipe_ev_tx: &mpsc::Sender<PipelineEvent>,
+        synthetic_audio: bool,
     ) -> Result<(Option<AudioConfig>, Option<AudioRuntime>)> {
         match sel {
             AudioSelection::Disabled => Ok((None, None)),
             sel => {
                 let (a_tx, a_rx) = mpsc::channel::<EncodedAudioFrame>(32);
-                let pipe = AudioPipeline::from_pipewire(
-                    capture_node_name,
-                    sel,
-                    bitrate_bps,
-                    frame_ms,
-                    audio_gen,
-                    a_tx,
-                    pipe_ev_tx.clone(),
-                )?;
+                let pipe = if synthetic_audio {
+                    AudioPipeline::synthetic_with_generation(
+                        bitrate_bps,
+                        frame_ms,
+                        audio_gen,
+                        a_tx,
+                        pipe_ev_tx.clone(),
+                    )?
+                } else {
+                    AudioPipeline::from_pipewire(
+                        capture_node_name,
+                        sel,
+                        bitrate_bps,
+                        frame_ms,
+                        audio_gen,
+                        a_tx,
+                        pipe_ev_tx.clone(),
+                    )?
+                };
                 Ok((
                     Some(AudioConfig {
                         codec: AudioCodec::Opus,
@@ -867,7 +962,7 @@ mod linux_main {
         video_tx: &mpsc::Sender<EncodedVideoFrame>,
         pipe_ev_tx: &mpsc::Sender<PipelineEvent>,
         internal_pli: &Arc<Notify>,
-        portal: &ScreenCastSession,
+        portal: &CaptureSource,
         server: &BroadcastServer,
         current_gen: &mut u64,
         existing_state: Option<CodecState>,
@@ -896,29 +991,24 @@ mod linux_main {
             effective_overrides.get(build_codec.config_key()).cloned()
         };
 
-        let res = portal.clone_pw_fd().and_then(|fd| {
-            VideoPipeline::from_pipewire(
-                fd,
-                portal.node_id,
-                make_video_params(
-                    portal,
-                    build_codec,
-                    *current_gen,
-                    next_cfg.max_width,
-                    next_cfg.max_height,
-                    next_cfg.fps,
-                    current_bitrate,
-                    build_factory.clone(),
-                    next_cfg.rate_control,
-                    next_cfg.qp,
-                    next_cfg.speed_preset,
-                ),
-                video_tx.clone(),
-                pipe_ev_tx.clone(),
-                Arc::clone(internal_pli),
-            )
-            .map_err(io::Error::other)
-        });
+        let res = portal.start_video_pipeline(
+            make_video_params(
+                portal,
+                build_codec,
+                *current_gen,
+                next_cfg.max_width,
+                next_cfg.max_height,
+                next_cfg.fps,
+                current_bitrate,
+                build_factory.clone(),
+                next_cfg.rate_control,
+                next_cfg.qp,
+                next_cfg.speed_preset,
+            ),
+            video_tx.clone(),
+            pipe_ev_tx.clone(),
+            Arc::clone(internal_pli),
+        );
 
         match res {
             Ok(p) => {
@@ -949,29 +1039,24 @@ mod linux_main {
                         .get(rb_state.codec.config_key())
                         .cloned()
                 };
-                match portal.clone_pw_fd().and_then(|fd| {
-                    VideoPipeline::from_pipewire(
-                        fd,
-                        portal.node_id,
-                        make_video_params(
-                            portal,
-                            rb_state.codec,
-                            *current_gen,
-                            fallback_cfg.max_width,
-                            fallback_cfg.max_height,
-                            fallback_cfg.fps,
-                            current_bitrate,
-                            rb_factory.clone(),
-                            fallback_cfg.rate_control,
-                            fallback_cfg.qp,
-                            fallback_cfg.speed_preset,
-                        ),
-                        video_tx.clone(),
-                        pipe_ev_tx.clone(),
-                        Arc::clone(internal_pli),
-                    )
-                    .map_err(io::Error::other)
-                }) {
+                match portal.start_video_pipeline(
+                    make_video_params(
+                        portal,
+                        rb_state.codec,
+                        *current_gen,
+                        fallback_cfg.max_width,
+                        fallback_cfg.max_height,
+                        fallback_cfg.fps,
+                        current_bitrate,
+                        rb_factory.clone(),
+                        fallback_cfg.rate_control,
+                        fallback_cfg.qp,
+                        fallback_cfg.speed_preset,
+                    ),
+                    video_tx.clone(),
+                    pipe_ev_tx.clone(),
+                    Arc::clone(internal_pli),
+                ) {
                     Ok(p) => {
                         p.force_keyframe();
                         *video_pipe = Some(p);
@@ -1123,7 +1208,7 @@ mod linux_main {
 
         let audio_selection = if cli.no_audio {
             AudioSelection::Disabled
-        } else if cli.audio_default_sink {
+        } else if cli.synthetic || cli.audio_default_sink {
             AudioSelection::DefaultSinkMonitor
         } else if !cli.audio_target.is_empty() {
             let nodes = list_audio_nodes(&capture_node_name)
@@ -1178,11 +1263,16 @@ mod linux_main {
         } else {
             cfg.restore_token.clone()
         };
-        let mut portal = if let (Some(term), Some(ev_rx), Some(app)) =
+        let mut portal = if cli.synthetic {
+            CaptureSource::Synthetic {
+                width: cfg.max_width.min(1280),
+                height: cfg.max_height.min(720),
+            }
+        } else if let (Some(term), Some(ev_rx), Some(app)) =
             (tui_guard.as_mut(), tui_ev_rx.as_mut(), tui_app.as_mut())
         {
             match run_portal_wait_tui(term, ev_rx, app, &log_buf, restore_token).await? {
-                Some(p) => p,
+                Some(p) => CaptureSource::Portal(p),
                 None => return Ok(()),
             }
         } else {
@@ -1190,7 +1280,7 @@ mod linux_main {
             let (portal_cancel_tx, portal_cancel_rx) = watch::channel(false);
             let portal_fut = ScreenCastSession::start(restore_token, portal_cancel_rx);
             tokio::pin!(portal_fut);
-            tokio::select! {
+            let session = tokio::select! {
                 res = &mut portal_fut => res.context("ScreenCast portal session failed")?,
                 _ = shutdown_signal() => {
                     let _ = portal_cancel_tx.send(true);
@@ -1198,22 +1288,22 @@ mod linux_main {
                     println!("\nCancelled before screen share started.");
                     return Ok(());
                 }
-            }
+            };
+            CaptureSource::Portal(session)
         };
 
-        let dims = match (portal.width, portal.height) {
+        let (pw_w, pw_h) = portal.dims();
+        let dims = match (pw_w, pw_h) {
             (Some(w), Some(h)) => format!("{w}x{h}"),
             _ => "auto".into(),
         };
-        info!("Portal granted PipeWire node {} ({dims})", portal.node_id);
+        info!("Capture source ready: {} ({dims})", portal.label());
 
-        if !disk_cfg_corrupt
+        if !portal.is_synthetic()
+            && !disk_cfg_corrupt
             && let Some(path) = HostConfig::config_path()
-            && let Err(err) = HostConfig::update_restore_token_at(
-                &path,
-                &mut disk_cfg,
-                portal.restore_token.clone(),
-            )
+            && let Err(err) =
+                HostConfig::update_restore_token_at(&path, &mut disk_cfg, portal.restore_token())
         {
             warn!("Failed to update restore_token: {err:#}");
         }
@@ -1234,9 +1324,7 @@ mod linux_main {
         };
         let mut audio_bitrate_bps = cfg.audio_bitrate_bps;
 
-        let mut video_pipe = Some(VideoPipeline::from_pipewire(
-            portal.clone_pw_fd()?,
-            portal.node_id,
+        let mut video_pipe = Some(portal.start_video_pipeline(
             make_video_params(
                 &portal,
                 run_cfg.codec,
@@ -1255,6 +1343,7 @@ mod linux_main {
             Arc::clone(&internal_pli),
         )?);
 
+        let synthetic_audio = cli.synthetic;
         let (audio_cfg, mut audio_runtime) = start_audio_runtime(
             &capture_node_name,
             &audio_selection,
@@ -1262,6 +1351,7 @@ mod linux_main {
             cfg.opus_frame_ms,
             current_audio_gen,
             &pipe_ev_tx,
+            synthetic_audio,
         )?;
         let mut audio_state = match EnabledAudioSelection::try_from_selection(&audio_selection) {
             Some(enabled) => HostAudioState::Active(enabled),
@@ -1269,7 +1359,7 @@ mod linux_main {
         };
 
         let (server, mut signals) = BroadcastServer::start_with_options(ServerOptions {
-            use_relays: true,
+            use_relays: !cli.no_relays,
             preferred_codec: cfg.codec,
             force_codec,
             host_supported_codecs: host_codecs.clone(),
@@ -1282,7 +1372,21 @@ mod linux_main {
         .await?;
 
         let ticket_str = server.ticket.encode();
-        let copied_initial = try_copy_to_clipboard(&ticket_str).await;
+        if let Some(ref ticket_path) = cli.ticket_file {
+            if let Some(parent) = ticket_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(ticket_path, format!("{ticket_str}\n")).with_context(|| {
+                format!("failed to write ticket file {}", ticket_path.display())
+            })?;
+        }
+        let copied_initial = if cli.synthetic {
+            false
+        } else {
+            try_copy_to_clipboard(&ticket_str).await
+        };
 
         if let Some(app) = tui_app.as_mut() {
             app.phase = AppPhase::Dashboard;
@@ -1290,8 +1394,9 @@ mod linux_main {
             app.active_codec = run_cfg.codec;
             app.preferred_codec = cfg.codec;
             app.active_encoder = video_pipe.as_ref().map(|p| p.encoder_info.clone());
-            app.telemetry.capture_width = portal.width;
-            app.telemetry.capture_height = portal.height;
+            let (cap_w, cap_h) = portal.dims();
+            app.telemetry.capture_width = cap_w;
+            app.telemetry.capture_height = cap_h;
             app.telemetry.started_at = Instant::now();
             if copied_initial {
                 app.set_toast(
@@ -1379,7 +1484,7 @@ mod linux_main {
                     }
                     break;
                 }
-                _ = &mut portal.closed_rx => {
+                _ = portal.wait_closed() => {
                     warn!("Screen share ended by portal.");
                     break;
                 }
@@ -1466,7 +1571,7 @@ mod linux_main {
                     }
                     match res {
                         Ok(new_portal) => {
-                            let old_portal = std::mem::replace(&mut portal, new_portal);
+                            let old_portal = std::mem::replace(&mut portal, CaptureSource::Portal(new_portal));
                             let target_state = server.bump_video_generation().await;
                             if let Some(old_pipe) = video_pipe.take() {
                                 old_pipe.stop().await;
@@ -1478,40 +1583,36 @@ mod linux_main {
                                 .encoder_overrides
                                 .get(build_codec.config_key())
                                 .cloned();
-                            match portal.clone_pw_fd().and_then(|fd| {
-                                VideoPipeline::from_pipewire(
-                                    fd,
-                                    portal.node_id,
-                                    make_video_params(
-                                        &portal,
-                                        build_codec,
-                                        current_gen,
-                                        run_cfg.max_width,
-                                        run_cfg.max_height,
-                                        run_cfg.fps,
-                                        current_bitrate,
-                                        build_factory.clone(),
-                                        run_cfg.rate_control,
-                                        run_cfg.qp,
-                                        run_cfg.speed_preset,
-                                    ),
-                                    video_tx.clone(),
-                                    pipe_ev_tx.clone(),
-                                    Arc::clone(&internal_pli),
-                                )
-                                .map_err(io::Error::other)
-                            }) {
+                            match portal.start_video_pipeline(
+                                make_video_params(
+                                    &portal,
+                                    build_codec,
+                                    current_gen,
+                                    run_cfg.max_width,
+                                    run_cfg.max_height,
+                                    run_cfg.fps,
+                                    current_bitrate,
+                                    build_factory.clone(),
+                                    run_cfg.rate_control,
+                                    run_cfg.qp,
+                                    run_cfg.speed_preset,
+                                ),
+                                video_tx.clone(),
+                                pipe_ev_tx.clone(),
+                                Arc::clone(&internal_pli),
+                            ) {
                                 Ok(new_pipe) => {
                                     video_pipe = Some(new_pipe);
                                     run_cfg.codec = build_codec;
                                     run_cfg.encoder_factory = build_factory;
                                     // Persist restore_token only after new pipeline succeeds.
-                                    if !disk_cfg_corrupt
+                                    if !portal.is_synthetic()
+                                        && !disk_cfg_corrupt
                                         && let Some(path) = HostConfig::config_path()
                                         && let Err(err) = HostConfig::update_restore_token_at(
                                             &path,
                                             &mut disk_cfg,
-                                            portal.restore_token.clone(),
+                                            portal.restore_token(),
                                         )
                                     {
                                         warn!("Failed to update restore_token: {err:#}");
@@ -1520,11 +1621,12 @@ mod linux_main {
                                     portal_tasks.spawn(old_portal.close());
                                     sync_video_ui(&mut tui_app, &run_cfg, &video_pipe, &effective.encoder_overrides);
                                     if let Some(app) = tui_app.as_mut() {
-                                        app.telemetry.capture_width = portal.width;
-                                        app.telemetry.capture_height = portal.height;
+                                        let (cap_w, cap_h) = portal.dims();
+                                        app.telemetry.capture_width = cap_w;
+                                        app.telemetry.capture_height = cap_h;
                                         app.set_toast("Switched captured screen/window", ToastKind::Info);
                                     }
-                                    info!("Screen repicked to PipeWire node {}", portal.node_id);
+                                    info!("Screen repicked to {}", portal.label());
                                 }
                                 Err(err) => {
                                     warn!("Failed to start video pipeline on repicked portal ({err}); attempting rollback to previous portal");
@@ -1537,29 +1639,24 @@ mod linux_main {
                                         .encoder_overrides
                                         .get(rb_codec.config_key())
                                         .cloned();
-                                    match portal.clone_pw_fd().and_then(|fd| {
-                                        VideoPipeline::from_pipewire(
-                                            fd,
-                                            portal.node_id,
-                                            make_video_params(
-                                                &portal,
-                                                rb_codec,
-                                                current_gen,
-                                                run_cfg.max_width,
-                                                run_cfg.max_height,
-                                                run_cfg.fps,
-                                                current_bitrate,
-                                                rb_factory.clone(),
-                                                run_cfg.rate_control,
-                                                run_cfg.qp,
-                                                run_cfg.speed_preset,
-                                            ),
-                                            video_tx.clone(),
-                                            pipe_ev_tx.clone(),
-                                            Arc::clone(&internal_pli),
-                                        )
-                                        .map_err(io::Error::other)
-                                    }) {
+                                    match portal.start_video_pipeline(
+                                        make_video_params(
+                                            &portal,
+                                            rb_codec,
+                                            current_gen,
+                                            run_cfg.max_width,
+                                            run_cfg.max_height,
+                                            run_cfg.fps,
+                                            current_bitrate,
+                                            rb_factory.clone(),
+                                            run_cfg.rate_control,
+                                            run_cfg.qp,
+                                            run_cfg.speed_preset,
+                                        ),
+                                        video_tx.clone(),
+                                        pipe_ev_tx.clone(),
+                                        Arc::clone(&internal_pli),
+                                    ) {
                                         Ok(rb_pipe) => {
                                             rb_pipe.force_keyframe();
                                             video_pipe = Some(rb_pipe);
@@ -1751,7 +1848,9 @@ mod linux_main {
                                 effective.qp = run_cfg.qp;
                                 effective.speed_preset = run_cfg.speed_preset;
                                 effective.audio_bitrate_bps = audio_bitrate_bps;
-                                effective.restore_token = portal.restore_token.clone();
+                                if !portal.is_synthetic() {
+                                    effective.restore_token = portal.restore_token();
+                                }
                                 apply_audio_selection(&mut effective, &audio_state.selection_for_save());
                                 let replaced_corrupt = disk_cfg_corrupt;
                                 match effective.save() {
@@ -2309,6 +2408,7 @@ mod linux_main {
                                     cfg.opus_frame_ms,
                                     current_audio_gen,
                                     &pipe_ev_tx,
+                                    synthetic_audio,
                                 ) {
                                     Ok((new_acfg, new_rt)) => {
                                         audio_runtime = new_rt;
@@ -2368,6 +2468,7 @@ mod linux_main {
                                             cfg.opus_frame_ms,
                                             current_audio_gen,
                                             &pipe_ev_tx,
+                                            synthetic_audio,
                                         ) {
                                             Ok((new_acfg, new_rt)) => {
                                                 audio_runtime = new_rt;
@@ -2406,6 +2507,15 @@ mod linux_main {
                                 }
                             }
                             UiCommand::RepickScreen => {
+                                if portal.is_synthetic() {
+                                    if let Some(app) = tui_app.as_mut() {
+                                        app.set_toast(
+                                            "Screen repick unavailable in --synthetic mode",
+                                            ToastKind::Warn,
+                                        );
+                                    }
+                                    continue;
+                                }
                                 while portal_tasks.try_join_next().is_some() {}
                                 if let Some(old) = active_repick.take() {
                                     let _ = old.cancel_tx.send(true);
@@ -2775,6 +2885,33 @@ mod linux_main {
             );
             assert!(matches!(res_rb, Ok(Some((_, false)))));
             assert!(app.as_ref().unwrap().toast.is_some());
+        }
+
+        #[test]
+        fn cli_parses_qa_synthetic_ticket_file_and_no_relays_flags() {
+            let cli = Cli::try_parse_from([
+                "quicstreamer-host",
+                "--synthetic",
+                "--no-relays",
+                "--ticket-file",
+                "/tmp/qs-test.ticket",
+                "--width",
+                "640",
+                "--height",
+                "360",
+                "--fps",
+                "30",
+            ])
+            .unwrap();
+            assert!(cli.synthetic);
+            assert!(cli.no_relays);
+            assert_eq!(
+                cli.ticket_file.as_deref(),
+                Some(std::path::Path::new("/tmp/qs-test.ticket"))
+            );
+            assert_eq!(cli.width, Some(640));
+            assert_eq!(cli.height, Some(360));
+            assert_eq!(cli.fps, Some(30));
         }
 
         #[test]

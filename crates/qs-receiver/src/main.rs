@@ -23,6 +23,10 @@ struct Cli {
     /// Display name sent to the host on connect (max 64 chars)
     #[arg(long)]
     name: Option<String>,
+
+    /// Disable Iroh relay servers (direct/local loopback QA only)
+    #[arg(long)]
+    no_relays: bool,
 }
 
 #[tokio::main]
@@ -43,7 +47,8 @@ async fn main() -> Result<()> {
         _ => None,
     };
 
-    let (addr, listener, router) = qs_receiver::bind_ui_server(cli.port, name, true).await?;
+    let (addr, listener, router) =
+        qs_receiver::bind_ui_server(cli.port, name, !cli.no_relays).await?;
 
     let url = match validated_ticket {
         Some(encoded) => format!("http://{addr}/#ticket={encoded}"),

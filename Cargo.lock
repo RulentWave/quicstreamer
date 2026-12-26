@@ -3277,6 +3277,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-video",
  "iroh",
+ "libc",
  "qs-proto",
  "qs-receiver",
  "rand 0.9.5",

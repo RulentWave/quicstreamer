@@ -480,4 +480,67 @@ mod tests {
             AudioSelection::from_nodes(&[&node])
         );
     }
+
+    #[test]
+    fn golden_layout_invariants_across_terminal_sizes() {
+        let logs = vec![LogEntry {
+            timestamp: "12:34:56".into(),
+            level: Level::INFO,
+            target: "qs_sender".into(),
+            message: "Streaming started".into(),
+        }];
+
+        // Standard 120x36 dashboard must show all primary panes, actions, and codecs cleanly.
+        let mut dash = sample_app(AppPhase::Dashboard);
+        dash.ticket = "qst1_golden_layout_ticket_0123456789".into();
+        let mut term120 = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        term120.draw(|f| render(f, &mut dash, &logs)).unwrap();
+        let text120 = buffer_text(&term120, ratatui::layout::Rect::new(0, 0, 120, 36));
+        for landmark in [
+            "QuicStreamer Host",
+            "Controls",
+            "Viewers",
+            "Logs",
+            "Copy",
+            "H.264",
+            "AV1",
+            "CBR",
+            "ABR",
+        ] {
+            assert!(
+                text120.contains(landmark),
+                "missing landmark {landmark:?} in 120x36 dashboard: {text120}"
+            );
+        }
+        assert!(
+            !text120.chars().any(|c| c.is_control()),
+            "control character leaked into 120x36 buffer"
+        );
+        // Controls, viewers, and logs panes must not overlap.
+        let cp = dash.hitboxes.controls_pane;
+        let vp = dash.hitboxes.viewers_pane;
+        let lp = dash.hitboxes.logs_pane;
+        assert!(cp.width > 0 && cp.height > 0);
+        assert!(vp.width > 0 && vp.height > 0);
+        assert!(lp.width > 0 && lp.height > 0);
+        assert!(cp.right() <= vp.x || vp.right() <= cp.x || cp.bottom() <= vp.y);
+        assert!(cp.bottom() <= lp.y || lp.height == 0);
+
+        // Compact 80x24 and short 80x9 remain control-free with non-overlapping Help footer.
+        for (w, h) in [(80, 24), (80, 9)] {
+            let mut app = sample_app(AppPhase::Dashboard);
+            app.modal = Modal::Help;
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| render(f, &mut app, &logs)).unwrap();
+            let txt = buffer_text(&t, ratatui::layout::Rect::new(0, 0, w, h));
+            assert!(
+                !txt.chars().any(|c| c.is_control()),
+                "control character leaked at {w}x{h}"
+            );
+            assert!(
+                txt.contains("Press Esc, q, or ? to close"),
+                "Help close hint missing at {w}x{h}"
+            );
+        }
+    }
 }
