@@ -17,7 +17,7 @@ use qs_proto::{
     ServerControl, SessionTicket, SessionToken, VideoCodec, VideoConfig, ViewerNetStats,
     codec_availability, fragment_frame, read_control_msg, write_control_msg,
 };
-use rand::RngCore;
+use rand::Rng;
 use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};

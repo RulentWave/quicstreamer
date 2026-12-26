@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io;
+use std::num::NonZero;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -7,10 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use futures::StreamExt;
 use tokio::sync::oneshot;
-use zbus::{
-    Connection, MatchRule, MessageStream,
-    zvariant::{OwnedObjectPath, OwnedValue, Value},
-};
+use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Variant};
 
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -58,18 +56,18 @@ async fn call_portal_request(
     body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
     timeout: Option<Duration>,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-) -> Result<HashMap<String, OwnedValue>> {
+) -> Result<HashMap<String, OwnedVariant>> {
     let sender = sender_segment(conn)?;
     let req_path = expected_request_path(&sender, handle_token);
     let rule = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender(PORTAL_DEST)?
-        .interface(REQUEST_IFACE)?
-        .member("Response")?
-        .path(req_path.as_str())?
-        .build();
+        .sender(PORTAL_DEST)
+        .interface(REQUEST_IFACE)
+        .member("Response")
+        .path(req_path.as_str())
+        .build()?;
 
-    let mut stream = MessageStream::for_match_rule(rule, conn, Some(4))
+    let mut stream = MessageStream::for_match_rule(rule, conn, NonZero::new(4))
         .await
         .context("failed to subscribe to portal Request::Response signal")?;
 
@@ -131,7 +129,7 @@ async fn call_portal_request(
         }
     };
 
-    let (code, results): (u32, HashMap<String, OwnedValue>) = msg
+    let (code, results): (u32, HashMap<String, OwnedVariant>) = msg
         .body()
         .deserialize()
         .with_context(|| format!("failed to decode portal Response for {method}"))?;
@@ -200,9 +198,12 @@ impl ScreenCastSession {
         // 1. CreateSession
         let create_token = next_token("create");
         let session_token = next_token("session");
-        let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        create_opts.insert("handle_token", Value::from(create_token.as_str()));
-        create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
+        let mut create_opts: HashMap<&str, Variant<'_>> = HashMap::new();
+        create_opts.insert("handle_token", Variant::from(create_token.as_str()));
+        create_opts.insert(
+            "session_handle_token",
+            Variant::from(session_token.as_str()),
+        );
 
         let create_res = call_portal_request(
             &conn,
@@ -224,18 +225,19 @@ impl ScreenCastSession {
         // Subscribe to Session::Closed immediately after session creation.
         let closed_rule = MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
-            .sender(PORTAL_DEST)?
-            .interface(SESSION_IFACE)?
-            .member("Closed")?
-            .path(session_path.as_str())?
-            .build();
-        let closed_stream = match MessageStream::for_match_rule(closed_rule, &conn, Some(2)).await {
-            Ok(s) => s,
-            Err(err) => {
-                close_session_path(&conn, &session_path).await;
-                return Err(err).context("failed to subscribe to Session::Closed");
-            }
-        };
+            .sender(PORTAL_DEST)
+            .interface(SESSION_IFACE)
+            .member("Closed")
+            .path(session_path.as_str())
+            .build()?;
+        let closed_stream =
+            match MessageStream::for_match_rule(closed_rule, &conn, NonZero::new(2)).await {
+                Ok(s) => s,
+                Err(err) => {
+                    close_session_path(&conn, &session_path).await;
+                    return Err(err).context("failed to subscribe to Session::Closed");
+                }
+            };
 
         let init_res =
             Self::negotiate_stream(&conn, &session_path, restore_token, &mut cancel_rx).await;
@@ -277,15 +279,15 @@ impl ScreenCastSession {
     ) -> Result<(u32, Option<u32>, Option<u32>, Option<String>, OwnedFd)> {
         // 2. SelectSources (Monitor | Window, embedded cursor, persistent restore token)
         let select_token = next_token("select");
-        let mut select_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        select_opts.insert("handle_token", Value::from(select_token.as_str()));
-        select_opts.insert("types", Value::from(1u32 | 2u32));
-        select_opts.insert("multiple", Value::from(false));
-        select_opts.insert("cursor_mode", Value::from(2u32));
-        select_opts.insert("persist_mode", Value::from(2u32));
+        let mut select_opts: HashMap<&str, Variant<'_>> = HashMap::new();
+        select_opts.insert("handle_token", Variant::from(select_token.as_str()));
+        select_opts.insert("types", Variant::from(1u32 | 2u32));
+        select_opts.insert("multiple", Variant::from(false));
+        select_opts.insert("cursor_mode", Variant::from(2u32));
+        select_opts.insert("persist_mode", Variant::from(2u32));
         let normalized_token = resolve_restore_token(restore_token);
         if let Some(ref tok) = normalized_token {
-            select_opts.insert("restore_token", Value::from(tok.as_str()));
+            select_opts.insert("restore_token", Variant::from(tok.as_str()));
         }
         let _ = call_portal_request(
             conn,
@@ -299,8 +301,8 @@ impl ScreenCastSession {
 
         // 3. Start (interactive picker; cancellable via cancel_rx)
         let start_token = next_token("start");
-        let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        start_opts.insert("handle_token", Value::from(start_token.as_str()));
+        let mut start_opts: HashMap<&str, Variant<'_>> = HashMap::new();
+        start_opts.insert("handle_token", Variant::from(start_token.as_str()));
         let start_res = call_portal_request(
             conn,
             "Start",
@@ -319,7 +321,7 @@ impl ScreenCastSession {
             .get("streams")
             .ok_or_else(|| anyhow!("Start response missing streams"))?
             .try_clone()?;
-        let streams: Vec<(u32, HashMap<String, OwnedValue>)> = streams_val
+        let streams: Vec<(u32, HashMap<String, OwnedVariant>)> = streams_val
             .try_into()
             .context("failed to decode portal streams array")?;
         let (node_id, props) = streams
@@ -333,7 +335,7 @@ impl ScreenCastSession {
         let (width, height) = parse_stream_size(raw_size);
 
         // 4. OpenPipeWireRemote
-        let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        let empty_opts: HashMap<&str, Variant<'_>> = HashMap::new();
         let fd_args = (session_path, empty_opts);
         let fd_fut = conn.call_method(
             Some(PORTAL_DEST),
@@ -346,7 +348,7 @@ impl ScreenCastSession {
             .await
             .context("OpenPipeWireRemote timed out")?
             .context("OpenPipeWireRemote call failed")?;
-        let z_fd: zbus::zvariant::OwnedFd = fd_reply
+        let z_fd: zbus::OwnedFd = fd_reply
             .body()
             .deserialize()
             .context("failed to decode PipeWire remote fd")?;

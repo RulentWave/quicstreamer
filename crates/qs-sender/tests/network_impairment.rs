@@ -8,7 +8,7 @@ use qs_proto::{
 };
 use qs_receiver::{ClientEvent, ConnectionCommand, SessionOptions, iroh_client};
 use qs_sender::server::{BroadcastServer, MediaFrame, ServerOptions};
-use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
+use rand::{RngExt, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use tokio::sync::mpsc;
 
 #[test]

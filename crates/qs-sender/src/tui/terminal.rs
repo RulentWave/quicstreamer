@@ -13,7 +13,10 @@ use ratatui::crossterm::{
     cursor,
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, MouseEventKind},
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode,
+    },
 };
 use tokio::sync::mpsc;
 
@@ -23,6 +26,19 @@ pub struct TerminalGuard {
     hook_active: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
     restored: bool,
+}
+
+/// Enters the alternate screen, enables mouse capture, and clears to origin
+/// without issuing a DSR cursor-position query (`\x1b[6n`).
+fn write_enter_commands<W: io::Write>(out: &mut W) -> io::Result<()> {
+    execute!(
+        out,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        Clear(ClearType::All),
+        cursor::MoveTo(0, 0),
+    )?;
+    out.flush()
 }
 
 /// Executes terminal teardown commands in safe order:
@@ -110,7 +126,11 @@ impl TerminalGuard {
         };
 
         let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        // Clear the alternate screen directly via crossterm because ratatui 0.30's
+        // `Terminal::clear()` issues a DSR cursor-position query (`\x1b[6n`) that fails
+        // on PTYs/terminals that do not answer DSR; `Terminal::new` already starts with
+        // an empty back buffer.
+        write_enter_commands(&mut stdout)?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let hook_active = Arc::new(AtomicBool::new(true));
@@ -126,8 +146,7 @@ impl TerminalGuard {
         }));
 
         let backend = CrosstermBackend::new(stdout);
-        let mut terminal = Terminal::new(backend)?;
-        terminal.clear()?;
+        let terminal = Terminal::new(backend)?;
 
         let stop_for_thread = Arc::clone(&stop_flag);
         let (tx, rx) = mpsc::channel(128);
@@ -188,6 +207,21 @@ impl Drop for TerminalGuard {
 mod tests {
     use super::*;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn enter_command_order_enters_alt_screen_clears_and_never_queries_cursor() {
+        let mut buf = Vec::new();
+        write_enter_commands(&mut buf).unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        let enter_alt = text.find("\x1b[?1049h").expect("enter alternate screen");
+        let mouse_on = text.find("\x1b[?1000h").expect("enable mouse capture");
+        let clear_all = text.find("\x1b[2J").expect("clear all");
+        let move_origin = text.find("\x1b[1;1H").expect("move cursor to origin");
+        assert!(enter_alt < mouse_on);
+        assert!(mouse_on < clear_all);
+        assert!(clear_all < move_origin);
+        assert!(!text.contains("\x1b[6n"), "must not emit DSR cursor query");
+    }
 
     #[test]
     fn restore_command_order_disables_mouse_shows_cursor_then_leaves_alt_screen() {
