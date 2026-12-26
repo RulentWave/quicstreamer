@@ -10,10 +10,17 @@ use tracing_subscriber::layer::Context;
 
 const MAX_LOG_ENTRIES: usize = 500;
 
+pub(crate) const fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Strip ECMA-48 / ANSI escape sequences (7-bit and 8-bit C1 CSI, OSC, DCS, SOS,
-/// PM, APC, nF intermediates, and two-char ESC) and replace remaining control
-/// characters (CR, LF, TAB, stray C0/C1) with spaces so untrusted viewer names or
-/// PipeWire/GStreamer strings cannot inject terminal control codes or leak payloads.
+/// PM, APC, nF intermediates, and two-char ESC) and replace remaining control or
+/// Unicode bidi override characters with spaces so untrusted viewer names or
+/// PipeWire/GStreamer strings cannot inject terminal control codes or spoof text.
 pub fn sanitize_terminal_text(input: &str) -> String {
     #[derive(Clone, Copy)]
     enum State {
@@ -58,7 +65,7 @@ pub fn sanitize_terminal_text(input: &str) -> String {
         }
         state = match state {
             State::Ground => {
-                if c.is_control() {
+                if c.is_control() || is_bidi_control(c) {
                     out.push(' ');
                 } else {
                     out.push(c);
@@ -106,10 +113,10 @@ pub fn sanitize_terminal_text(input: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub struct LogEntry {
-    pub timestamp: String,
+    pub timestamp: Arc<str>,
     pub level: Level,
-    pub target: String,
-    pub message: String,
+    pub target: Arc<str>,
+    pub message: Arc<str>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -224,10 +231,10 @@ impl<S: Subscriber> Layer<S> for LogBufferLayer {
             .unwrap_or(meta.target())
             .to_string();
         self.buffer.push(LogEntry {
-            timestamp: format_hms_utc(),
+            timestamp: Arc::from(format_hms_utc()),
             level: *meta.level(),
-            target: sanitize_terminal_text(&target),
-            message: sanitize_terminal_text(&msg),
+            target: Arc::from(sanitize_terminal_text(&target)),
+            message: Arc::from(sanitize_terminal_text(&msg)),
         });
     }
 }

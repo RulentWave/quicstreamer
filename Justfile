@@ -3,30 +3,43 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 default:
     @just --list
 
-# Fast CI-matching checks (fmt, clippy, check, unit/loopback/UI tests, receiver dep purity)
+# Fast CI-matching checks (fmt, strict clippy, check, unit/UI tests, receiver dep purity)
 qa-fast:
     cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --lib --bins --all-features -- -D warnings -D clippy::wildcard_enum_match_arm -D clippy::match_wildcard_for_single_variants -D clippy::unwrap_used -D clippy::indexing_slicing
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo check --workspace --all-targets
     cargo test -p qs-proto -p qs-receiver
     cargo test -p qs-sender -- --skip hardware_ --skip opusenc_
     node --test crates/qs-receiver/tests/ui.test.mjs
-    ! cargo tree -p qs-receiver | grep -iE 'ratatui|crossterm|gstreamer|zbus|pipewire'
+    tree="$(cargo tree -p qs-receiver)" && ! printf '%s\n' "$tree" | grep -qiE 'ratatui|crossterm|gstreamer|zbus|pipewire'
 
-# Simulated network impairment, ABR recovery, and Iroh loopback integration tests
+# Reliable uni-stream framing bounds, Standby <-> Live loopback, slow-viewer isolation
 qa-net:
     cargo test -p qs-sender --test network_impairment --test loopback_iroh
 
-# Golden TestBackend layout checks + real PTY interactive TUI tests
+# Golden TestBackend TUI layout checks + real PTY interactive host tests
 qa-tui:
     cargo test -p qs-sender --lib tui::
     cargo test -p qs-sender --test tui_pty
 
-# Local GPU / hardware encoder capability matrix (auto-discovers VA-API, Vulkan, CPU)
+# Local GPU / hardware encoder capability matrix (serialized to avoid VCN context resets)
 qa-gpu:
-    cargo test -p qs-sender --test gpu_matrix -- --nocapture
-    cargo test -p qs-sender --lib hardware_
+    cargo test -p qs-sender --test gpu_matrix -- --nocapture --test-threads=1
+    cargo test -p qs-sender --lib hardware_ -- --test-threads=1
     cargo test -p qs-sender --lib opusenc_
+
+# Formal verification of qs-proto framing bounds & RFC 1982 wraparound
+qa-kani:
+    cargo kani -p qs-proto --lib
+
+# Dependency advisories, bans, licenses, and sources audit
+qa-deny:
+    cargo deny --locked check advisories bans licenses sources
+
+# Mutation testing on core parsing/decision/state-machine modules
+qa-mutants:
+    cargo mutants -p qs-proto -f crates/qs-proto/src/media.rs -f crates/qs-proto/src/codec.rs -f crates/qs-proto/src/control.rs
 
 # One-time setup for isolated Playwright Chromium browser E2E suite
 qa-browser-setup:

@@ -2,9 +2,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(2);
+/// Hard upper bound on `pw-dump` stdout/stderr reads (16 MiB).
+const MAX_PW_DUMP_BYTES: u64 = 16 * 1024 * 1024;
 
 pub fn default_capture_node_name() -> String {
     format!("quicstreamer-audio-capture-{}", std::process::id())
@@ -144,6 +147,15 @@ pub fn parse_pw_audio_nodes(json: &str, capture_node_name: &str) -> Result<Vec<A
         if name == capture_node_name || name.starts_with("quicstreamer-") {
             continue;
         }
+        let serial = props.get("object.serial").and_then(Value::as_u64);
+        // Reject nodes whose resulting PipeWire target object would be empty.
+        let has_valid_target = match kind {
+            AudioNodeKind::App => serial.is_some() || !name.is_empty(),
+            AudioNodeKind::Sink | AudioNodeKind::Source => !name.is_empty(),
+        };
+        if !has_valid_target {
+            continue;
+        }
 
         let display_name = match kind {
             AudioNodeKind::App => non_empty_prop(props, "application.name")
@@ -159,7 +171,6 @@ pub fn parse_pw_audio_nodes(json: &str, capture_node_name: &str) -> Result<Vec<A
         .to_string();
 
         let binary = non_empty_prop(props, "application.process.binary").map(ToOwned::to_owned);
-        let serial = props.get("object.serial").and_then(Value::as_u64);
 
         nodes.push(AudioTargetNode {
             id,
@@ -203,7 +214,7 @@ pub fn find_audio_node_index(nodes: &[AudioTargetNode], query: &str) -> Option<u
 
 pub fn resolve_audio_target(nodes: &[AudioTargetNode], query: &str) -> Option<AudioSelection> {
     let idx = find_audio_node_index(nodes, query)?;
-    Some(AudioSelection::from_node(&nodes[idx]))
+    Some(AudioSelection::from_node(nodes.get(idx)?))
 }
 
 pub fn resolve_audio_targets(
@@ -219,7 +230,10 @@ pub fn resolve_audio_targets(
         let Some(idx) = find_audio_node_index(nodes, q) else {
             return Err(q.to_string());
         };
-        let spec = AudioTargetSpec::from_node(&nodes[idx]);
+        let Some(node) = nodes.get(idx) else {
+            return Err(q.to_string());
+        };
+        let spec = AudioTargetSpec::from_node(node);
         if !specs.iter().any(|s| s.target_object == spec.target_object) {
             specs.push(spec);
         }
@@ -231,220 +245,107 @@ pub fn resolve_audio_targets(
     }
 }
 
-async fn run_command_with_timeout(program: &str, args: &[&str]) -> Result<std::process::Output> {
-    let mut cmd = Command::new(program);
-    cmd.args(args).kill_on_drop(true);
-    let out = tokio::time::timeout(SUBPROCESS_TIMEOUT, cmd.output())
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
         .await
-        .with_context(|| format!("{program} timed out after {SUBPROCESS_TIMEOUT:?}"))?
+        .context("failed reading helper process output")?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(anyhow!(
+            "helper process output exceeded {max_bytes} byte limit"
+        ));
+    }
+    Ok(buf)
+}
+
+async fn run_command_bounded_with_limit(
+    program: &str,
+    args: &[&str],
+    max_bytes: u64,
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("failed to execute {program}"))?;
-    Ok(out)
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("{program} missing stdout pipe"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("{program} missing stderr pipe"))?;
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let read_res = tokio::time::timeout_at(deadline, async {
+        tokio::try_join!(
+            read_bounded(stdout, max_bytes),
+            read_bounded(stderr, max_bytes)
+        )
+    })
+    .await;
+
+    match read_res {
+        Ok(Ok((out, err))) => {
+            let status = match tokio::time::timeout_at(deadline, child.wait()).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(e).with_context(|| format!("failed waiting on {program}"));
+                }
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(anyhow!(
+                        "{program} timed out waiting to exit after {timeout:?}"
+                    ));
+                }
+            };
+            Ok((status, out, err))
+        }
+        Ok(Err(err)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(err)
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(anyhow!("{program} timed out after {timeout:?}"))
+        }
+    }
+}
+
+async fn run_command_bounded(
+    program: &str,
+    args: &[&str],
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    run_command_bounded_with_limit(program, args, MAX_PW_DUMP_BYTES, SUBPROCESS_TIMEOUT).await
 }
 
 pub async fn list_audio_nodes(capture_node_name: &str) -> Result<Vec<AudioTargetNode>> {
-    let out = run_command_with_timeout("pw-dump", &[]).await?;
-    if !out.status.success() {
+    let (status, stdout, stderr) = run_command_bounded("pw-dump", &[]).await?;
+    if !status.success() {
         return Err(anyhow!(
             "pw-dump exited with {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
+            status,
+            String::from_utf8_lossy(&stderr)
         ));
     }
-    let text = String::from_utf8(out.stdout).context("pw-dump output was not UTF-8")?;
+    let text = String::from_utf8(stdout).context("pw-dump output was not UTF-8")?;
     parse_pw_audio_nodes(&text, capture_node_name)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_sinks_apps_sources_filters_self_sorts_and_skips_overflow_ids() {
-        let sample = serde_json::json!([
-            {
-                "id": 4294967297u64,
-                "type": "PipeWire:Interface:Node",
-                "info": { "props": { "media.class": "Audio/Sink", "node.name": "overflow" } }
-            },
-            {
-                "id": 77,
-                "type": "PipeWire:Interface:Node",
-                "info": { "props": {
-                    "media.class": "Audio/Source/Virtual",
-                    "node.name": "easyeffects_source",
-                    "node.description": "Easy Effects Source",
-                    "object.serial": 177
-                }}
-            },
-            {
-                "id": 54,
-                "type": "PipeWire:Interface:Node",
-                "info": { "props": {
-                    "media.class": "Audio/Sink",
-                    "node.name": "alsa_output.headset",
-                    "node.description": "BlackShark V3 Pro",
-                    "object.serial": 154
-                }}
-            },
-            {
-                "id": 76,
-                "type": "PipeWire:Interface:Node",
-                "info": { "props": {
-                    "media.class": "Audio/Sink",
-                    "node.name": "easyeffects_sink",
-                    "node.description": "Easy Effects Sink",
-                    "object.serial": 176
-                }}
-            },
-            {
-                "id": 213,
-                "type": "PipeWire:Interface:Node",
-                "info": { "props": {
-                    "media.class": "Stream/Output/Audio",
-                    "node.name": "PengVIn",
-                    "application.name": "PengVIn",
-                    "application.process.binary": "pengvin-bin",
-                    "object.serial": 913
-                }}
-            },
-            {
-                "id": 126,
-                "type": "PipeWire:Interface:Node",
-                "info": { "props": {
-                    "media.class": "Stream/Output/Audio",
-                    "node.name": "ringrtc",
-                    "application.name": "ringrtc",
-                    "application.process.binary": "signal-desktop",
-                    "object.serial": 826
-                }}
-            },
-            {
-                "id": 999,
-                "type": "PipeWire:Interface:Node",
-                "info": { "props": {
-                    "media.class": "Stream/Input/Audio",
-                    "node.name": "qs-cap-self"
-                }}
-            },
-            {
-                "id": 1000,
-                "type": "PipeWire:Interface:Node",
-                "info": { "props": {
-                    "media.class": "Audio/Sink",
-                    "node.name": "quicstreamer-temp-sink"
-                }}
-            },
-            {
-                "id": 1001,
-                "type": "PipeWire:Interface:Port",
-                "info": { "props": { "node.id": 54 } }
-            }
-        ])
-        .to_string();
-
-        let nodes = parse_pw_audio_nodes(&sample, "qs-cap-self").unwrap();
-        assert_eq!(nodes.len(), 5);
-        // Sorted by kind (Sink -> App -> Source), then display_name case-insensitively.
-        assert_eq!(nodes[0].id, 54);
-        assert_eq!(nodes[0].kind, AudioNodeKind::Sink);
-        assert_eq!(nodes[1].id, 76);
-        assert_eq!(nodes[1].kind, AudioNodeKind::Sink);
-        assert_eq!(nodes[2].id, 213);
-        assert_eq!(nodes[2].kind, AudioNodeKind::App);
-        assert_eq!(nodes[3].id, 126);
-        assert_eq!(nodes[3].kind, AudioNodeKind::App);
-        assert_eq!(nodes[4].id, 77);
-        assert_eq!(nodes[4].kind, AudioNodeKind::Source);
-
-        // App targets resolve to object.serial; Sink/Source targets resolve to node.name.
-        assert_eq!(nodes[0].pipewire_target(), "alsa_output.headset");
-        assert_eq!(nodes[2].pipewire_target(), "913");
-        assert_eq!(nodes[4].pipewire_target(), "easyeffects_source");
-    }
-
-    #[test]
-    fn resolves_audio_target_by_exact_id_serial_name_and_substring() {
-        let nodes = vec![
-            AudioTargetNode {
-                id: 54,
-                serial: Some(154),
-                kind: AudioNodeKind::Sink,
-                name: "alsa_output.headset".into(),
-                display_name: "BlackShark V3 Pro".into(),
-                binary: None,
-            },
-            AudioTargetNode {
-                id: 213,
-                serial: Some(913),
-                kind: AudioNodeKind::App,
-                name: "PengVIn".into(),
-                display_name: "PengVIn".into(),
-                binary: Some("pengvin-game".into()),
-            },
-            AudioTargetNode {
-                id: 77,
-                serial: Some(177),
-                kind: AudioNodeKind::Source,
-                name: "easyeffects_source".into(),
-                display_name: "Easy Effects Source".into(),
-                binary: None,
-            },
-        ];
-
-        assert_eq!(resolve_audio_target(&nodes, "   "), None);
-        assert_eq!(resolve_audio_target(&nodes, "missing"), None);
-
-        assert_eq!(
-            resolve_audio_target(&nodes, "easyeffects_source"),
-            Some(AudioSelection::Targets(vec![AudioTargetSpec {
-                target_object: "easyeffects_source".into(),
-                capture_sink: false,
-                label: "[Source] Easy Effects Source".into(),
-            }]))
-        );
-        assert_eq!(
-            resolve_audio_target(&nodes, "54"),
-            Some(AudioSelection::Targets(vec![AudioTargetSpec {
-                target_object: "alsa_output.headset".into(),
-                capture_sink: true,
-                label: "[Sink monitor] BlackShark V3 Pro".into(),
-            }]))
-        );
-        assert_eq!(
-            resolve_audio_target(&nodes, "913"),
-            Some(AudioSelection::Targets(vec![AudioTargetSpec {
-                target_object: "913".into(),
-                capture_sink: false,
-                label: "[App] PengVIn".into(),
-            }]))
-        );
-        assert_eq!(
-            resolve_audio_target(&nodes, "pengvin-game"),
-            Some(AudioSelection::Targets(vec![AudioTargetSpec {
-                target_object: "913".into(),
-                capture_sink: false,
-                label: "[App] PengVIn".into(),
-            }]))
-        );
-        // Multi-target resolution preserves order, deduplicates, and reports missing query.
-        assert_eq!(
-            resolve_audio_targets(&nodes, &["54".into(), "pengvin-game".into(), "913".into()]),
-            Ok(AudioSelection::Targets(vec![
-                AudioTargetSpec {
-                    target_object: "alsa_output.headset".into(),
-                    capture_sink: true,
-                    label: "[Sink monitor] BlackShark V3 Pro".into(),
-                },
-                AudioTargetSpec {
-                    target_object: "913".into(),
-                    capture_sink: false,
-                    label: "[App] PengVIn".into(),
-                },
-            ]))
-        );
-        assert_eq!(
-            resolve_audio_targets(&nodes, &["54".into(), "missing".into()]),
-            Err("missing".into())
-        );
-    }
-}
+mod tests;

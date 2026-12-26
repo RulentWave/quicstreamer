@@ -56,7 +56,7 @@ test("PcmRingProcessor handles push, bounds, drift crossfade, underrun, and rese
   const p = new Proc();
 
   // Short right channel must fall back to left instead of writing NaN.
-  const left = new Float32Array(3000).fill(0.5);
+  const left = new Float32Array(5000).fill(0.5);
   const right = new Float32Array(100).fill(0.25);
   p.port.onmessage({ data: { type: "push", left, right } });
   const outL = new Float32Array(128);
@@ -66,30 +66,30 @@ test("PcmRingProcessor handles push, bounds, drift crossfade, underrun, and rese
   assert.equal(outR[50], 0.25);
   assert.equal(outR[120], 0.5);
 
-  // Trigger drift trim (>6720 samples -> trimmed to 3360 with crossfade).
-  const big = new Float32Array(4000).fill(1.0);
+  // Trigger drift trim (>11520 samples at 48kHz -> trimmed to 4800 with crossfade).
+  const big = new Float32Array(8000).fill(1.0);
   p.port.onmessage({ data: { type: "push", left: big, right: big } });
-  assert.equal(p.buffered, 3360);
+  assert.equal(p.buffered, 4800);
   assert.ok(p.left[p.readPos] >= 0.4 && p.left[p.readPos] <= 1.0);
 
-  // Overflow past capacity (>14400 samples) clamps cleanly without negative or runaway buffer.
-  const huge = new Float32Array(18000).fill(0.75);
+  // Overflow past capacity (>28800 samples) clamps cleanly without negative or runaway buffer.
+  const huge = new Float32Array(32000).fill(0.75);
   p.port.onmessage({ data: { type: "push", left: huge, right: huge } });
-  assert.equal(p.buffered, 3360);
+  assert.equal(p.buffered, 4800);
 
   // Reset clears buffer completely.
   p.port.onmessage({ data: { type: "reset" } });
   assert.equal(p.buffered, 0);
   assert.equal(p.playing, false);
 
-  // Wrap-around drift crossfade across capacity boundary (14400).
-  const chunk = new Float32Array(5000).fill(0.2);
+  // Wrap-around drift crossfade across capacity boundary (28800).
+  const chunk = new Float32Array(12000).fill(0.2);
   p.port.onmessage({ data: { type: "push", left: chunk, right: chunk } });
   const drainL = new Float32Array(128);
   const drainR = new Float32Array(128);
-  for (let i = 0; i < 30; i++) p.process([], [[drainL, drainR]]);
-  p.port.onmessage({ data: { type: "push", left: new Float32Array(12000).fill(0.8), right: new Float32Array(12000).fill(0.8) } });
-  assert.equal(p.buffered, 3360);
+  for (let i = 0; i < 40; i++) p.process([], [[drainL, drainR]]);
+  p.port.onmessage({ data: { type: "push", left: new Float32Array(22000).fill(0.8), right: new Float32Array(22000).fill(0.8) } });
+  assert.equal(p.buffered, 4800);
 });
 
 test("player.js closes newly created decoder if configure throws", () => {
@@ -103,16 +103,33 @@ test("player.js closes newly created decoder if configure throws", () => {
   assert.equal(closed, 1);
 });
 
-test("player.js fragment parser rejects unanchored keys and malformed percent-encoding", () => {
-  const { parseTicketFromHash, computeFps } = loadPlayerHelpers();
-  assert.equal(parseTicketFromHash("#ticket=qst1_abc"), "qst1_abc");
-  assert.equal(parseTicketFromHash("#foo_ticket=qst1_evil"), null);
-  const badPct = parseTicketFromHash("#ticket=%E0%A4%A");
-  assert.equal(typeof badPct, "string"); // URLSearchParams handles safely without throwing
-  assert.equal(parseTicketFromHash(""), null);
+test("player.js fragment parser rejects unanchored, duplicate, non-qst1, and malformed percent-encoding", () => {
+  const { parseTicketStateFromHash, parseSessionEpoch, shouldHandleShortcut, computeFps } = loadPlayerHelpers();
+  assert.deepEqual({ ...parseTicketStateFromHash("#ticket=qst1_abc") }, { state: "valid", value: "qst1_abc" });
+  assert.deepEqual({ ...parseTicketStateFromHash("#foo_ticket=qst1_evil") }, { state: "absent", value: null });
+  assert.deepEqual({ ...parseTicketStateFromHash("#ticket=qst1_a&ticket=qst1_b") }, { state: "invalid", value: null });
+  assert.deepEqual({ ...parseTicketStateFromHash("#ticket=%E0%A4%A") }, { state: "invalid", value: null });
+  assert.deepEqual({ ...parseTicketStateFromHash("#ticket=bad_prefix") }, { state: "invalid", value: null });
+  assert.deepEqual({ ...parseTicketStateFromHash("") }, { state: "absent", value: null });
+  assert.equal(parseSessionEpoch(0), 0);
+  assert.equal(parseSessionEpoch(65535), 65535);
+  assert.equal(parseSessionEpoch(-1), null);
+  assert.equal(parseSessionEpoch(65536), null);
+  assert.equal(parseSessionEpoch(Number.NaN), null);
   assert.equal(computeFps(30, 500), 60);
   assert.equal(computeFps(30, 1000), 30);
   assert.equal(computeFps(10, 0), 0);
+
+  // [UI-11] Shortcut guard ignores modifiers and editable targets safely.
+  assert.equal(shouldHandleShortcut({ key: "f", target: null }), true);
+  assert.equal(shouldHandleShortcut({ key: "f", ctrlKey: true, target: { tagName: "DIV" } }), false);
+  assert.equal(shouldHandleShortcut({ key: "h", metaKey: true, target: { tagName: "DIV" } }), false);
+  assert.equal(shouldHandleShortcut({ key: "h", altKey: true, target: { tagName: "DIV" } }), false);
+  assert.equal(shouldHandleShortcut({ key: "h", target: { tagName: "INPUT" } }), false);
+  assert.equal(shouldHandleShortcut({ key: "h", target: { tagName: "TEXTAREA" } }), false);
+  assert.equal(shouldHandleShortcut({ key: "h", target: { tagName: "SELECT" } }), false);
+  assert.equal(shouldHandleShortcut({ key: "h", target: { tagName: "DIV", isContentEditable: true } }), false);
+  assert.equal(shouldHandleShortcut({ key: "h", target: { tagName: "DIV" } }), true);
 });
 
 test("player.js always closes VideoFrame and AudioData even when callbacks throw", () => {
@@ -138,17 +155,17 @@ test("player.js always closes VideoFrame and AudioData even when callbacks throw
 test("PcmRingProcessor scales buffer thresholds from worklet sampleRate", () => {
   const Proc44 = loadWorkletClass(44100);
   const p44 = new Proc44();
-  assert.equal(p44.capacity, 13230);
-  assert.equal(p44.prefillTarget, 2646);
-  assert.equal(p44.maxBuffered, 6174);
-  assert.equal(p44.trimTarget, 3087);
+  assert.equal(p44.capacity, 26460);
+  assert.equal(p44.prefillTarget, 4410);
+  assert.equal(p44.maxBuffered, 10584);
+  assert.equal(p44.trimTarget, 4410);
 
   const Proc16 = loadWorkletClass(16000);
   const p16 = new Proc16();
-  assert.equal(p16.capacity, 4800);
-  assert.equal(p16.prefillTarget, 960);
-  assert.equal(p16.maxBuffered, 2240);
-  assert.equal(p16.trimTarget, 1120);
+  assert.equal(p16.capacity, 9600);
+  assert.equal(p16.prefillTarget, 1600);
+  assert.equal(p16.maxBuffered, 3840);
+  assert.equal(p16.trimTarget, 1600);
 });
 
 test("player.js audio failure policy backs off, caps to failed, ignores stale gen, and detects sample-rate changes", () => {
@@ -240,10 +257,15 @@ function createPlayerBrowserHarness({
   onAudioDecoderCreated,
   onVideoIsConfigSupported,
   initialAudioCtxState = "running",
+  initialHash = "",
+  hasVideoDecoder = true,
 }) {
   const code = fs.readFileSync(path.join(uiDir, "player.js"), "utf8");
+  const html = fs.readFileSync(path.join(uiDir, "index.html"), "utf8");
+  const validIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
   const elements = new Map();
   function getEl(id) {
+    assert.ok(validIds.has(id), `Unknown DOM element id in test: "${id}"`);
     if (!elements.has(id)) {
       const classes = new Set();
       const listeners = new Map();
@@ -357,6 +379,7 @@ function createPlayerBrowserHarness({
       this.decodeCalls = [];
       this.closed = false;
       this.outputCb = init?.output || null;
+      this.errorCb = init?.error || null;
       audioDecodersCreated.push(this);
       if (onAudioDecoderCreated) onAudioDecoderCreated(this, init);
     }
@@ -386,6 +409,7 @@ function createPlayerBrowserHarness({
       this.decodeCalls = [];
       this.closed = false;
       this.outputCb = init?.output || null;
+      this.errorCb = init?.error || null;
       videoDecodersCreated.push(this);
     }
     configure(cfg) {
@@ -401,6 +425,7 @@ function createPlayerBrowserHarness({
     }
   }
 
+  const historyReplaced = [];
   const ctx = vm.createContext({
     Float32Array,
     Uint8Array,
@@ -411,7 +436,12 @@ function createPlayerBrowserHarness({
     JSON,
     console: { warn: () => {}, log: () => {}, error: () => {} },
     performance: { now: () => nowMs },
-    location: { protocol: "http:", host: "127.0.0.1:8080", hash: "" },
+    location: { protocol: "http:", host: "127.0.0.1:8080", pathname: "/", search: "", hash: initialHash },
+    history: {
+      replaceState: (_s, _t, url) => {
+        historyReplaced.push(url);
+      },
+    },
     document: {
       getElementById: getEl,
       fullscreenElement: null,
@@ -425,7 +455,7 @@ function createPlayerBrowserHarness({
     AudioContext: FakeAudioContext,
     AudioWorkletNode: FakeAudioWorkletNode,
     AudioDecoder: FakeAudioDecoder,
-    VideoDecoder: FakeVideoDecoder,
+    VideoDecoder: hasVideoDecoder ? FakeVideoDecoder : undefined,
     EncodedVideoChunk: FakeEncodedVideoChunk,
     EncodedAudioChunk: FakeEncodedAudioChunk,
     requestAnimationFrame: (fn) => {
@@ -446,20 +476,22 @@ function createPlayerBrowserHarness({
   vm.runInContext(code, ctx);
 
   function makeAudioPacket(ptsUs = 0) {
-    const ab = new ArrayBuffer(14);
+    const ab = new ArrayBuffer(16);
     const dv = new DataView(ab);
     dv.setUint8(0, 2); // kind = audio
     dv.setUint8(1, 1);
-    dv.setBigUint64(2, BigInt(ptsUs));
+    dv.setUint16(2, 0); // config_epoch (unused for audio)
+    dv.setBigUint64(4, BigInt(ptsUs));
     return ab;
   }
 
-  function makeVideoPacket(isKey, ptsUs = 1000) {
-    const ab = new ArrayBuffer(14);
+  function makeVideoPacket(isKey, ptsUs = 1000, configEpoch = 1) {
+    const ab = new ArrayBuffer(16);
     const dv = new DataView(ab);
     dv.setUint8(0, 1); // kind = video
     dv.setUint8(1, isKey ? 1 : 0);
-    dv.setBigUint64(2, BigInt(ptsUs));
+    dv.setUint16(2, configEpoch & 0xffff);
+    dv.setBigUint64(4, BigInt(ptsUs));
     return ab;
   }
 
@@ -491,11 +523,12 @@ function createPlayerBrowserHarness({
       rafQueue = [];
       for (const fn of pending) fn();
     },
-    sendVideoConfig: async ({ codec, width, height, fps, codec_string }) => {
+    sendVideoConfig: async ({ codec, width, height, fps, codec_string, session_epoch = 1 }) => {
       wsInstance.onmessage({
         data: JSON.stringify({
           type: "video_config",
           codec,
+          session_epoch,
           width,
           height,
           fps,
@@ -504,8 +537,8 @@ function createPlayerBrowserHarness({
       });
       await flushMicrotasks();
     },
-    sendVideoPacket: (isKey, ptsUs = 1000) => {
-      wsInstance.onmessage({ data: makeVideoPacket(isKey, ptsUs) });
+    sendVideoPacket: (isKey, ptsUs = 1000, configEpoch = 1) => {
+      wsInstance.onmessage({ data: makeVideoPacket(isKey, ptsUs, configEpoch) });
     },
     sendAudioPacket: (ptsUs = 2000) => {
       wsInstance.onmessage({ data: makeAudioPacket(ptsUs) });
@@ -785,7 +818,7 @@ test("ensureAudioPipeline replays queued new-key audio_config when in-flight old
   assert.equal(addCalls, 7);
   assert.equal(h.audioConfigureCalls.length, 1);
   assert.equal(h.audioConfigureCalls[0].sampleRate, 44100);
-  assert.equal(h.getEl("audio-unlock-banner").classList.contains("error"), false);
+  assert.equal(h.getEl("audio-unlock-btn").classList.contains("error"), false);
 });
 
 test("player.js consumeAudioData tries f32-planar first and falls back to native s16/s16-planar/f32", () => {
@@ -1078,7 +1111,7 @@ test("PcmRingProcessor guards invalid sampleRate, handles edge chunks, fade-in, 
   // Fade-in ramp when starting playback and non-zero underrun/trim/overflow stats.
   p.port.onmessage({ data: { type: "reset" } });
   p.port.onmessage({
-    data: { type: "push", left: new Float32Array(3000).fill(1.0), right: new Float32Array(3000).fill(1.0) },
+    data: { type: "push", left: new Float32Array(5000).fill(1.0), right: new Float32Array(5000).fill(1.0) },
   });
   const outL = new Float32Array(128);
   const outR = new Float32Array(128);
@@ -1086,9 +1119,9 @@ test("PcmRingProcessor guards invalid sampleRate, handles edge chunks, fade-in, 
   assert.ok(outL[0] > 0 && outL[0] < 0.1, "first sample should fade in from near zero");
   assert.equal(outL[64], 1.0);
 
-  // Force overflow + trim.
+  // Force overflow + trim (>28800 capacity at 48kHz).
   p.port.onmessage({
-    data: { type: "push", left: new Float32Array(20000).fill(0.5), right: new Float32Array(20000).fill(0.5) },
+    data: { type: "push", left: new Float32Array(30000).fill(0.5), right: new Float32Array(30000).fill(0.5) },
   });
   assert.ok(p.overflows >= 1);
   assert.ok(p.trims >= 1);
@@ -1135,8 +1168,6 @@ test("player.js audio error banner, dismiss, and status/path HUD sync", async ()
     data: JSON.stringify({
       type: "stats",
       rtt_ms: 5,
-      loss_pct: 0,
-      jitter_ms: 2,
       recv_kbps: 5000,
       host_bitrate_kbps: 6000,
       dropped_frames: 0,
@@ -1322,8 +1353,6 @@ test("player.js isolates rejecting hev1 probe and keeps #st-res format consisten
     data: JSON.stringify({
       type: "stats",
       rtt_ms: 10,
-      loss_pct: 0,
-      jitter_ms: 1,
       recv_kbps: 4000,
       host_bitrate_kbps: 4000,
       dropped_frames: 0,
@@ -1349,8 +1378,6 @@ test("player.js isolates rejecting hev1 probe and keeps #st-res format consisten
     data: JSON.stringify({
       type: "stats",
       rtt_ms: 10,
-      loss_pct: 0,
-      jitter_ms: 1,
       recv_kbps: 5000,
       host_bitrate_kbps: 5000,
       viewer_count: 1,
@@ -1552,4 +1579,330 @@ test("player.js handles midstream audio mute/disable and re-enable without leaki
   assert.equal(h.audioDecodersCreated.length, 2);
   h.sendAudioPacket(3000);
   assert.equal(h.audioDecodersCreated[1].decodeCalls.length, 1);
+});
+
+test("player.js gates deltas and requests keyframe on same-codec_string resolution change", async () => {
+  const h = createPlayerBrowserHarness({});
+  await flushMicrotasks();
+
+  await h.sendVideoConfig({
+    codec: "H.264",
+    width: 1280,
+    height: 720,
+    fps: 30,
+    codec_string: "avc1.640028",
+  });
+  assert.equal(h.videoDecodersCreated.length, 1);
+  const dec = h.videoDecodersCreated[0];
+  const sentBefore = h.sentMessages.length;
+
+  // Initial keyframe followed by delta decode normally.
+  h.sendVideoPacket(true, 1000);
+  h.sendVideoPacket(false, 34000);
+  assert.equal(dec.decodeCalls.length, 2);
+
+  // Same codec_string, different resolution: must reuse decoder, request keyframe,
+  // and drop delta frames until a new keyframe arrives.
+  await h.sendVideoConfig({
+    codec: "H.264",
+    width: 640,
+    height: 360,
+    fps: 60,
+    codec_string: "avc1.640028",
+  });
+  assert.equal(h.videoDecodersCreated.length, 1);
+  assert.equal(dec.closed, false);
+  const kfReqs = h.sentMessages
+    .slice(sentBefore)
+    .filter((m) => m.includes("request_keyframe"));
+  assert.ok(kfReqs.length >= 1, "expected request_keyframe on resolution change");
+
+  // Stale delta before new keyframe must be gated.
+  h.sendVideoPacket(false, 67000);
+  assert.equal(dec.decodeCalls.length, 2);
+
+  // New keyframe unlocks decoding again.
+  h.sendVideoPacket(true, 0);
+  h.sendVideoPacket(false, 16666);
+  assert.equal(dec.decodeCalls.length, 4);
+
+  const canvas = h.getEl("video-canvas");
+  dec.outputCb({ displayWidth: 640, displayHeight: 360, close: () => {} });
+  h.stepRaf();
+  assert.equal(canvas.width, 640);
+  assert.equal(canvas.height, 360);
+});
+
+test("player.js drops stale pre-epoch video chunks and gates deltas on session_epoch transition including wraparound", async () => {
+  const h = createPlayerBrowserHarness({});
+  await flushMicrotasks();
+
+  await h.sendVideoConfig({
+    codec: "H.264",
+    session_epoch: 65535,
+    width: 1280,
+    height: 720,
+    fps: 60,
+    codec_string: "avc1.640028",
+  });
+  assert.equal(h.videoDecodersCreated.length, 1);
+  const dec = h.videoDecodersCreated[0];
+
+  h.sendVideoPacket(true, 1000, 65535);
+  h.sendVideoPacket(false, 17666, 65535);
+  assert.equal(dec.decodeCalls.length, 2);
+
+  // Same codec_string AND same resolution, but session_epoch wraps 65535 -> 0.
+  const sentBefore = h.sentMessages.length;
+  await h.sendVideoConfig({
+    codec: "H.264",
+    session_epoch: 0,
+    width: 1280,
+    height: 720,
+    fps: 60,
+    codec_string: "avc1.640028",
+  });
+  assert.equal(h.videoDecodersCreated.length, 1);
+  assert.equal(dec.closed, false);
+  const kfReqs = h.sentMessages
+    .slice(sentBefore)
+    .filter((m) => m.includes("request_keyframe"));
+  assert.ok(kfReqs.length >= 1, "expected request_keyframe on epoch advance");
+
+  // Stale pre-epoch keyframe and delta from epoch 65535 must BOTH be dropped.
+  h.sendVideoPacket(true, 34000, 65535);
+  h.sendVideoPacket(false, 50000, 65535);
+  assert.equal(dec.decodeCalls.length, 2);
+
+  // Early delta from new epoch 0 before keyframe must be gated.
+  h.sendVideoPacket(false, 51000, 0);
+  assert.equal(dec.decodeCalls.length, 2);
+
+  // Keyframe from epoch 0 unlocks decoding cleanly.
+  h.sendVideoPacket(true, 67000, 0);
+  h.sendVideoPacket(false, 83666, 0);
+  assert.equal(dec.decodeCalls.length, 4);
+  assert.equal(dec.decodeCalls[2].type, "key");
+  assert.equal(dec.decodeCalls[2].timestamp, 67000);
+  assert.equal(dec.decodeCalls[3].type, "delta");
+});
+
+test("player.js handles Standby -> Live transition on same socket and host audio_mute badge", async () => {
+  const h = createPlayerBrowserHarness({});
+  await flushMicrotasks();
+
+  await h.sendVideoConfig({
+    codec: "H.264",
+    session_epoch: 1,
+    width: 1280,
+    height: 720,
+    fps: 30,
+    codec_string: "avc1.640028",
+  });
+  await h.sendAudioConfig(48000, 2, true);
+  assert.equal(h.videoDecodersCreated.length, 1);
+  assert.equal(h.audioDecodersCreated.length, 1);
+
+  // Host toggles soft mute -> HUD shows "Muted by host" and resets worklet without closing AudioContext.
+  h.getWs().onmessage({ data: JSON.stringify({ type: "audio_mute", muted: true }) });
+  await flushMicrotasks();
+  assert.equal(h.getEl("st-audio").textContent, "Muted by host");
+  assert.equal(h.audioCtxCreated.length, 1);
+  assert.equal(h.audioDecodersCreated[0].closed, false);
+
+  // Host stops to Standby -> keeps WS open, tears down decoders, shows empty state overlay.
+  h.getWs().onmessage({ data: JSON.stringify({ type: "status", state: "standby", message: "Connected · Standby" }) });
+  await flushMicrotasks();
+  assert.equal(h.videoDecodersCreated[0].closed, true);
+  assert.equal(h.audioDecodersCreated[0].closed, true);
+  assert.equal(h.getEl("empty-state").classList.contains("hidden"), false);
+  assert.equal(h.getEl("connect-btn").textContent, "Disconnect");
+
+  // Host restarts Live with new session_epoch and codec on the same connection.
+  await h.sendVideoConfig({
+    codec: "VP9",
+    session_epoch: 2,
+    width: 640,
+    height: 360,
+    fps: 60,
+    codec_string: "vp09.00.41.08",
+  });
+  assert.equal(h.videoDecodersCreated.length, 2);
+  assert.equal(h.getEl("st-codec").textContent, "VP9");
+  assert.equal(h.getEl("st-res").textContent, "640x360 @ 60");
+
+  // [UI-4] Disconnecting from Live clears non-zero canvas, resets st-audio to Off, and resets stats HUD.
+  await h.sendAudioConfig(48000, 2, true);
+  h.getWs().onmessage({ data: JSON.stringify({ type: "audio_mute", muted: true }) });
+  h.getWs().onmessage({
+    data: JSON.stringify({
+      type: "stats",
+      rtt_ms: 12,
+      recv_kbps: 4200,
+      host_bitrate_kbps: 6000,
+      viewer_count: 2,
+      dropped_frames: 3,
+      path_kind: "direct",
+      path_label: "Direct (127.0.0.1:1234)",
+    }),
+  });
+  h.getEl("video-canvas").width = 1280;
+  h.getEl("video-canvas").height = 720;
+  await flushMicrotasks();
+  assert.equal(h.getEl("st-audio").textContent, "Muted by host");
+  h.getWs().onmessage({ data: JSON.stringify({ type: "status", state: "disconnected", message: "Disconnected" }) });
+  await flushMicrotasks();
+  assert.equal(h.getEl("video-canvas").width, 0);
+  assert.equal(h.getEl("video-canvas").height, 0);
+  assert.equal(h.getEl("st-audio").textContent, "Off");
+  for (const id of ["st-fps", "st-rtt", "st-recv", "st-host-br", "st-viewers", "st-dropped"]) {
+    assert.equal(h.getEl(id).textContent, "—", `${id} must reset on disconnect`);
+  }
+
+  // [UI-3] Configured decoder preserves epoch filtering on NaN / -1 / 65536 updates,
+  // and closes a stale pending frame on real epoch transition.
+  await h.sendVideoConfig({
+    codec: "VP9",
+    session_epoch: 5,
+    width: 640,
+    height: 360,
+    fps: 60,
+    codec_string: "vp09.00.41.08",
+  });
+  const dec = h.videoDecodersCreated[h.videoDecodersCreated.length - 1];
+  const makeVideoPacket = (epoch, isKey, ptsUs) => {
+    const ab = new ArrayBuffer(16);
+    const dv = new DataView(ab);
+    dv.setUint8(0, 1); // video
+    dv.setUint8(1, isKey ? 1 : 0);
+    dv.setUint16(2, epoch, false);
+    dv.setBigUint64(4, BigInt(ptsUs), false);
+    return ab;
+  };
+  for (const badEpoch of [Number.NaN, -1, 65536]) {
+    await h.sendVideoConfig({
+      codec: "VP9",
+      session_epoch: badEpoch,
+      width: 640,
+      height: 360,
+      fps: 60,
+      codec_string: "vp09.00.41.08",
+    });
+  }
+  const beforeDecode = dec.decodeCalls.length;
+  h.getWs().onmessage({ data: makeVideoPacket(0, true, 10) });
+  h.getWs().onmessage({ data: makeVideoPacket(65535, true, 20) });
+  h.getWs().onmessage({ data: makeVideoPacket(4, true, 30) });
+  assert.equal(dec.decodeCalls.length, beforeDecode, "stale/coerced epochs must stay dropped");
+  h.getWs().onmessage({ data: makeVideoPacket(5, true, 40) });
+  assert.equal(dec.decodeCalls.length, beforeDecode + 1, "active epoch 5 must still decode");
+
+  let closedPending = false;
+  dec.outputCb({
+    displayWidth: 640,
+    displayHeight: 360,
+    close: () => {
+      closedPending = true;
+    },
+  });
+  await h.sendVideoConfig({
+    codec: "VP9",
+    session_epoch: 6,
+    width: 640,
+    height: 360,
+    fps: 60,
+    codec_string: "vp09.00.41.08",
+  });
+  assert.equal(closedPending, true, "pending frame from prior epoch must be closed");
+
+  // [UI-5] Status transition to reconnecting clears stale decoder error badge.
+  dec.errorCb(new Error("boom"));
+  await flushMicrotasks();
+  h.getWs().onmessage({
+    data: JSON.stringify({ type: "status", state: "reconnecting", message: "Reconnecting..." }),
+  });
+  await flushMicrotasks();
+  assert.equal(h.getEl("status-badge").textContent, "Reconnecting...");
+});
+
+test("player.js ws.onopen enforces 3-state ticket fragment parsing", async () => {
+  // Invalid fragment fails closed with error status and sends no connect.
+  const hInvalid = createPlayerBrowserHarness({ initialHash: "#ticket=qst1_a&ticket=qst1_b" });
+  await flushMicrotasks();
+  hInvalid.getWs().readyState = 1;
+  hInvalid.getWs().onopen();
+  await flushMicrotasks();
+  assert.equal(hInvalid.getEl("status-badge").className, "badge error");
+  assert.match(hInvalid.getEl("status-badge").textContent, /Invalid session ticket/i);
+  assert.equal(hInvalid.sentMessages.length, 0);
+
+  // Absent fragment stays disconnected without error.
+  const hAbsent = createPlayerBrowserHarness({ initialHash: "" });
+  await flushMicrotasks();
+  hAbsent.getWs().readyState = 1;
+  hAbsent.getWs().onopen();
+  await flushMicrotasks();
+  assert.equal(hAbsent.sentMessages.length, 0);
+  assert.notEqual(hAbsent.getEl("status-badge").className, "badge error");
+
+  // Valid fragment auto-fills and sends connect.
+  const hValid = createPlayerBrowserHarness({ initialHash: "#ticket=qst1_valid123" });
+  await flushMicrotasks();
+  hValid.getWs().readyState = 1;
+  hValid.getWs().onopen();
+  await flushMicrotasks();
+  assert.equal(hValid.getEl("ticket-input").value, "qst1_valid123");
+  assert.ok(hValid.sentMessages.some((m) => JSON.parse(m).type === "connect"));
+});
+
+test("player.js sends empty supported_video when VideoDecoder is unavailable", async () => {
+  const h = createPlayerBrowserHarness({ hasVideoDecoder: false });
+  await flushMicrotasks();
+  h.getEl("ticket-input").value = "qst1_test";
+  h.getWs().readyState = 1;
+  h.getEl("connect-btn").click();
+  await flushMicrotasks();
+  const connectMsg = h.sentMessages.find((s) => JSON.parse(s).type === "connect");
+  assert.ok(connectMsg, "expected connect WS message");
+  assert.deepEqual(JSON.parse(connectMsg).supported_video, []);
+});
+
+test("player.js probeCapabilities fails closed to empty list when VideoDecoder supports zero codecs", async () => {
+  const h = createPlayerBrowserHarness({
+    onVideoIsConfigSupported: async (cfg) => ({ supported: false, config: cfg }),
+  });
+  await flushMicrotasks();
+  h.getEl("ticket-input").value = "qst1_test";
+  h.getWs().readyState = 1;
+  h.getEl("connect-btn").click();
+  await flushMicrotasks();
+  const connectMsg = h.sentMessages.find((s) => {
+    try {
+      return JSON.parse(s).type === "connect";
+    } catch (_) {
+      return false;
+    }
+  });
+  assert.ok(connectMsg, "expected connect WS message");
+  assert.deepEqual(JSON.parse(connectMsg).supported_video, []);
+});
+
+test("e2e.mjs escapeMdCell and isMissingEncoderLog enforce safe formatting and strict skip matching", () => {
+  const e2eSrc = fs.readFileSync(path.join(uiDir, "..", "..", "..", "qa", "browser", "e2e.mjs"), "utf8");
+  const stripFn = e2eSrc.match(/function stripAnsi\(text\) \{[\s\S]*?\n\}/)?.[0];
+  const escapeFn = e2eSrc.match(/function escapeMdCell\(text\) \{[\s\S]*?\n\}/)?.[0];
+  const missingFn = e2eSrc.match(/function isMissingEncoderLog\(logs\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(stripFn && escapeFn && missingFn, "expected helpers in qa/browser/e2e.mjs");
+  const helpers = vm.runInNewContext(`${stripFn}\n${escapeFn}\n${missingFn}\n({ escapeMdCell, isMissingEncoderLog });`);
+
+  assert.equal(helpers.escapeMdCell("a\r\nb\rc"), "a b c");
+  assert.equal(helpers.escapeMdCell("foo\\|bar"), "foo\\\\\\|bar");
+  const edge = helpers.escapeMdCell("a".repeat(179) + "|b");
+  assert.equal(edge, "a".repeat(179) + "\\|");
+  assert.ok(!edge.endsWith("\\") || edge.endsWith("\\|"));
+
+  assert.equal(helpers.isMissingEncoderLog("file not found"), false);
+  assert.equal(helpers.isMissingEncoderLog("device unavailable"), false);
+  assert.equal(helpers.isMissingEncoderLog("Error: no supported GStreamer video encoders found"), true);
+  assert.equal(helpers.isMissingEncoderLog("WARN No encoder for AV1; falling back to H.264"), true);
 });

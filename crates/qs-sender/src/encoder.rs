@@ -360,7 +360,9 @@ fn uint_range(pspec: &glib::ParamSpec) -> Option<(u32, u32)> {
     if let Ok(u) = pspec.clone().downcast::<glib::ParamSpecUInt>() {
         Some((u.minimum(), u.maximum()))
     } else if let Ok(i) = pspec.clone().downcast::<glib::ParamSpecInt>() {
-        Some((i.minimum().max(0) as u32, i.maximum().max(0) as u32))
+        let lo = u32::try_from(i.minimum().max(0)).unwrap_or(0);
+        let hi = u32::try_from(i.maximum().max(0)).unwrap_or(u32::MAX);
+        Some((lo, hi))
     } else {
         None
     }
@@ -379,6 +381,12 @@ fn enum_values(pspec: &glib::ParamSpec) -> Vec<(i32, String)> {
         .iter()
         .map(|v| (v.value(), v.nick().to_ascii_lowercase()))
         .collect()
+}
+
+fn clamp_qp_range(raw_min: u32, max: u32, preferred_default: u32) -> (u32, u32, u32) {
+    let min = raw_min.max(1).min(max);
+    let default_value = preferred_default.clamp(min, max);
+    (min, max, default_value)
 }
 
 fn probe_qp_spec(elem: &gst::Element, codec: VideoCodec) -> Option<QpSpec> {
@@ -412,12 +420,15 @@ fn probe_qp_spec(elem: &gst::Element, codec: VideoCodec) -> Option<QpSpec> {
         }
     }
     if let Some(p) = elem.find_property("crf") {
-        return uint_range(&p).map(|(min, max)| QpSpec {
-            props: QpProps::Single("crf"),
-            min: min.max(1),
-            max,
-            default_value: 35u32.clamp(min.max(1), max),
-            live: is_live_mutable(&p),
+        return uint_range(&p).map(|(raw_min, max)| {
+            let (min, max, default_value) = clamp_qp_range(raw_min, max, 35);
+            QpSpec {
+                props: QpProps::Single("crf"),
+                min,
+                max,
+                default_value,
+                live: is_live_mutable(&p),
+            }
         });
     }
     if let Some(p) = elem.find_property("cq-level") {
@@ -430,12 +441,15 @@ fn probe_qp_spec(elem: &gst::Element, codec: VideoCodec) -> Option<QpSpec> {
         });
     }
     if let Some(p) = elem.find_property("quantizer") {
-        return uint_range(&p).map(|(min, max)| QpSpec {
-            props: QpProps::Single("quantizer"),
-            min: min.max(1),
-            max,
-            default_value: 26u32.clamp(min.max(1), max),
-            live: is_live_mutable(&p),
+        return uint_range(&p).map(|(raw_min, max)| {
+            let (min, max, default_value) = clamp_qp_range(raw_min, max, 26);
+            QpSpec {
+                props: QpProps::Single("quantizer"),
+                min,
+                max,
+                default_value,
+                live: is_live_mutable(&p),
+            }
         });
     }
     None
@@ -641,7 +655,7 @@ fn probe_encoder_element(
         if !evs.is_empty() {
             let numeric_vals: Vec<u32> = evs
                 .iter()
-                .filter_map(|(v, _)| (*v >= 1).then_some(*v as u32))
+                .filter_map(|(v, _)| (*v >= 1).then(|| u32::try_from(*v).ok()).flatten())
                 .collect();
             let min = numeric_vals.iter().copied().min().unwrap_or(1);
             let max = numeric_vals.iter().copied().max().unwrap_or(9);
@@ -696,98 +710,4 @@ fn probe_encoder_element(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_enc(codec: VideoCodec, name: &str, priority: u32) -> DiscoveredEncoder {
-        DiscoveredEncoder {
-            codec,
-            factory_name: name.into(),
-            display_name: name.into(),
-            kind: EncoderBackendKind::Software,
-            priority,
-            rate_control_modes: vec![RateControlMode::Cbr],
-            rc_strategy: RateControlStrategy::Fixed,
-            rate_control_live: false,
-            bitrate_spec: None,
-            speed_spec: None,
-            qp_spec: None,
-            va_postproc_factory: None,
-            raw_format: "I420",
-        }
-    }
-
-    #[test]
-    fn classifies_va_vulkan_nvenc_and_software_factories() {
-        assert_eq!(
-            classify_factory("vaav1enc"),
-            Some((VideoCodec::Av1, EncoderBackendKind::VaApi, 10))
-        );
-        assert_eq!(
-            classify_factory("varenderD129h265enc"),
-            Some((VideoCodec::H265, EncoderBackendKind::VaApi, 40))
-        );
-        assert_eq!(
-            classify_factory("vulkanh264device1enc"),
-            Some((VideoCodec::H264, EncoderBackendKind::Vulkan, 35))
-        );
-        assert_eq!(
-            classify_factory("svtav1enc"),
-            Some((VideoCodec::Av1, EncoderBackendKind::Software, 60))
-        );
-        assert_eq!(
-            classify_factory("vp9enc"),
-            Some((VideoCodec::Vp9, EncoderBackendKind::Software, 60))
-        );
-        assert_eq!(classify_factory("opusenc"), None);
-        // Negative cases: empty or non-numeric device indices must be rejected.
-        assert_eq!(classify_factory("varenderDav1enc"), None);
-        assert_eq!(classify_factory("vulkanh264deviceenc"), None);
-        assert_eq!(classify_factory("vulkanh264deviceXenc"), None);
-    }
-
-    #[test]
-    fn registry_sorts_resolves_and_strategy_never_emits_unverified_nicks() {
-        let reg = EncoderRegistry::from_entries(vec![
-            mk_enc(VideoCodec::Av1, "svtav1enc", 60),
-            mk_enc(VideoCodec::Av1, "vaav1enc", 10),
-            mk_enc(VideoCodec::Vp9, "vp9enc", 60),
-        ]);
-        assert_eq!(
-            reg.supported_codecs(),
-            vec![VideoCodec::Av1, VideoCodec::Vp9]
-        );
-        assert_eq!(
-            reg.resolve(VideoCodec::Av1, None).unwrap().factory_name,
-            "vaav1enc"
-        );
-        assert_eq!(
-            reg.resolve(VideoCodec::Av1, Some("svtav1enc"))
-                .unwrap()
-                .factory_name,
-            "svtav1enc"
-        );
-        // Missing override falls back to highest-priority encoder.
-        assert_eq!(
-            reg.resolve(VideoCodec::Av1, Some("nonexistent"))
-                .unwrap()
-                .factory_name,
-            "vaav1enc"
-        );
-        assert!(reg.find_factory("vp9enc").is_some());
-        assert!(reg.find_factory("missing").is_none());
-
-        let strat = RateControlStrategy::Fixed;
-        assert_eq!(strat.supported_modes(), vec![RateControlMode::Cbr]);
-        assert_eq!(strat.enum_nick_for(RateControlMode::Cbr), None);
-        let e = RateControlStrategy::EnumProp {
-            prop: "rate-control",
-            modes: vec![(RateControlMode::Vbr, "vbr".into())],
-        };
-        assert_eq!(e.enum_nick_for(RateControlMode::Cbr), None);
-        assert_eq!(
-            e.enum_nick_for(RateControlMode::Vbr),
-            Some(("rate-control", "vbr"))
-        );
-    }
-}
+mod tests;

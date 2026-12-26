@@ -128,7 +128,7 @@ button.primary:hover {
   background: rgba(34, 197, 94, 0.12);
 }
 
-.badge.connecting, .badge.reconnecting {
+.badge.connecting, .badge.reconnecting, .badge.standby {
   color: var(--warn);
   border-color: rgba(245, 158, 11, 0.4);
   background: rgba(245, 158, 11, 0.12);
@@ -183,6 +183,7 @@ button.primary:hover {
   display: flex;
   align-items: center;
   justify-content: center;
+  background: var(--bg);
   pointer-events: none;
 }
 

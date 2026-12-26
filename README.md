@@ -1,24 +1,23 @@
 # QuicStreamer
 
-Ultra-low-latency (<100ms) P2P gaming and screen streaming from **Linux (Wayland + xdg-desktop-portal + PipeWire + VA-API)** to **macOS and Windows** over **Iroh QUIC datagrams**.
+QuicStreamer streams your Linux Wayland screen and audio directly to macOS, Windows, and Linux web browsers over Iroh QUIC reliable unidirectional streams.
 
-## Architecture
+## How It Works
+
+You configure stream settings **before** streaming starts. Settings stay locked while the stream is live so encoder pipelines stay simple and predictable. When you stop a stream, connected viewers return to **Standby** on the **same session ticket**. You can change codecs, bitrate, resolution, or audio source and start again without sending a new link.
 
 - **`qs-proto`** — Shared wire protocol:
-  - Ephemeral copy-pasteable session tickets (`qst1_...`, Ed25519 EndpointAddr + random 16-byte session token).
-  - Unreliable QUIC datagrams with a 20-byte `MediaHeader` for zero-HoL-blocking video and Opus audio delivery.
-  - Reliable bidirectional control stream for `Hello`/`Welcome`, `RequestKeyframe` (PLI), `Ping`/`Pong` RTT measurement, `ReceiverStats`, and dynamic codec/audio config updates.
-  - Multi-viewer `CodecNegotiator` (`AV1 > H.265 > H.264 > VP9`), auto-downgrading when an incompatible viewer joins and auto-upgrading back to preferred when they leave.
-  - Multi-viewer AIMD `AbrController` (with `ABR` and `Fixed` manual bitrate modes) and `PliThrottler`.
-- **`qs-receiver` (`quicstreamer-rx`)** — 100% pure Rust single binary for macOS, Windows, and Linux:
-  - Zero GStreamer, PipeWire, D-Bus, or C media runtime dependencies.
-  - Serves an embedded WebCodecs (`VideoDecoder` + `AudioDecoder` for AV1, H.265/HEVC, H.264, VP9, and Opus) + `AudioWorklet` player UI on `127.0.0.1` and opens your default browser automatically.
-  - Auto-reconnects on transient network drops and exposes live stats (`H`) and fullscreen (`F` or double-click).
-- **`qs-sender` (`quicstreamer-host`)** — Linux host binary:
-  - Interactive **Ratatui** terminal dashboard (startup audio picker, portal wait state, live controls, 60s video bitrate sparkline, viewers table, and collapsible/scrollable logs) with keyboard & mouse support. Falls back automatically to plain CLI logs when not attached to a TTY or when `--no-tui` / `--headless` is passed.
-  - `xdg-desktop-portal` ScreenCast picker via `zbus` (monitor or window, embedded cursor, prompts on startup by default, optional `--restore` to reuse the saved `restore_token`, live repick via `r` without dropping viewers).
-  - Direct PipeWire audio source picker via `pw-dump` + `pipewiresrc` `target-object`: pick/mix any output sink monitor, running app stream, virtual/hardware audio source, mute (`m`), or video-only (`--no-audio`).
-  - Auto-discovered GStreamer encoders per codec (VA-API primary/secondary GPUs, Vulkan, NVENC, SVT-AV1, x264, x265, VP9) with live rate-control (`CBR`/`VBR`/`CQP`/`QVBR`), speed/quality preset, QP, ABR/Fixed bitrate, resolution/FPS cap, and Opus audio bitrate controls.
+  - Copy-paste session tickets (`qst1_...`) with constant-time token verification.
+  - Separate reliable QUIC unidirectional streams for video and audio, using a 24-byte `MediaFrameHeader` and monotonic `SessionEpoch`.
+  - Bidirectional control stream for `Hello`/`Welcome`, `StreamStarted`, `VideoConfigReady`, `StreamStandby`, `AudioMuteChanged`, `RequestKeyframe`, `Ping`/`Pong`, and stats.
+- **`qs-receiver` (`quicstreamer-rx`)** — Pure Rust single binary for macOS, Windows, and Linux:
+  - No GStreamer, PipeWire, D-Bus, or ratatui dependencies.
+  - Serves an embedded WebCodecs + `AudioWorklet` player on `127.0.0.1` with strict loopback `Host`/`Origin` checks.
+  - Shows a Standby overlay when the host stops streaming and automatically resumes when the host starts again on the same ticket.
+- **`qs-sender` (`quicstreamer-host`)** — Linux Wayland host:
+  - Interactive Ratatui interface with three clear phases: **Setup (Standby)**, **Starting**, and **Live**.
+  - Linear zero-copy GStreamer video pipeline (PipeWire / `vapostproc` / VA-API, with fallback for Vulkan and CPU encoders) and optional Opus audio capture via PipeWire.
+  - Soft audio mute (`m`) drops audio frames while live without restarting PipeWire.
 
 ## Quickstart
 
@@ -28,78 +27,46 @@ Ultra-low-latency (<100ms) P2P gaming and screen streaming from **Linux (Wayland
 cargo run --release -p qs-sender
 ```
 
-1. Pick a PipeWire audio source in the interactive prompt (output sink monitor, running app, audio source, or video-only).
-2. Choose your monitor or window in the KDE ScreenCast portal dialog.
-3. Copy the printed `qst1_...` session ticket (also copied via `wl-copy` if installed) and send it to your viewer(s).
+1. Copy the persistent `qst1_...` ticket shown in the header (`c`).
+2. Adjust codec, encoder, rate control, fixed bitrate, resolution cap, FPS, and audio source in **Setup**.
+3. Press `s` (or select **Start Streaming** and press `Enter`) to pick a screen/window and go live.
+4. While live: `m` toggles soft mute, `f` forces a keyframe, `x` or `Esc` stops back to **Standby** on the same ticket, `q` quits.
 
-Common flags:
+Common CLI flags:
 
 ```bash
 quicstreamer-host \
   --codec av1 \
   --encoder vaav1enc \
   --rate-control cbr \
+  --bitrate 8000 \
   --width 1920 --height 1080 --fps 60 \
-  --bitrate-mode abr --start-bitrate 6000 --min-bitrate 1500 --max-bitrate 14000 \
-  --audio-bitrate 128 \
-  --audio-target "Easy Effects Sink"
+  --audio-bitrate 128
 ```
 
-You can also pass `--bitrate 12000` (implies fixed mode), `--qp 26`, `--speed 6`, `--audio-default-sink`, `--no-audio`, or `--no-tui` / `--headless` for plain CLI logging.
-
-Inside the Ratatui dashboard:
-- `Tab` switches pane · `↑/↓` (`j/k`) moves · `←/→` or `-/+` (hold `Shift` for coarse steps) adjusts · `Enter` types exact values
-- `f` force keyframe · `c` copy ticket · `s` save settings to `~/.config/quicstreamer/config.toml` · `a` switch audio · `m` mute/unmute · `r` repick screen · `l` collapse/expand logs · `?` help · `q` quit
-- Codecs without a host encoder or unsupported by any connected viewer are grayed out and blocked from selection.
-
-By default, `quicstreamer-host` opens the monitor/window picker on every launch (`--repick` is accepted for compatibility). To reuse the saved `restore_token` and skip the picker prompt:
-
-```bash
-quicstreamer-host --restore
-```
-
-Config defaults live at `~/.config/quicstreamer/config.toml` (pass `--save-config` to persist CLI overrides).
+Use `--no-tui` / `--headless` to auto-start without the terminal UI, `--auto-start` to start immediately inside the TUI, `--restore` to reuse the saved portal token, `--no-audio` for video only, and `--log-file <PATH>` to append plain-text `debug` logs to a file (uses `RUST_LOG` if set; keeps the terminal/TUI at `info`). Config defaults live at `~/.config/quicstreamer/config.toml`.
 
 ### Receiver (macOS / Windows / Linux)
 
 ```bash
 quicstreamer-rx
-# or jump straight in with a ticket:
+# or open directly with a ticket:
 quicstreamer-rx "qst1_..."
 ```
 
-Your default browser opens to a local WebCodecs player on `http://127.0.0.1:<port>/`. Multiple viewers can paste the same ticket simultaneously.
+Your browser opens to `http://127.0.0.1:<port>/`. Press `H` for stats and `F` (or double-click) for fullscreen. Pass `--log-file <PATH>` to append plain-text `debug` logs to a file (uses `RUST_LOG` if set; keeps the terminal at `info`).
 
-## Testing & Automated QA
-
-Use the unified `Justfile` to run each QA tier locally (or run all tiers and generate a Markdown report under `target/qa-reports/latest.md`):
+## Testing
 
 ```bash
-# Fast CI-matching checks (fmt, clippy, check, unit/loopback/UI tests, receiver dep purity)
-just qa-fast
-
-# Simulated network impairment (loss/reordering/duplication/bursts), ABR recovery, and Iroh loopback
-just qa-net
-
-# Golden TestBackend TUI layout checks + real PTY interactive host tests
-just qa-tui
-
-# Auto-discovered local GPU / encoder capability matrix (VA-API dGPU/iGPU, Vulkan, CPU)
-just qa-gpu
-
-# One-time Playwright Chromium install (isolated under qa/browser/) + full-stack browser E2E
-just qa-browser-setup
-just qa-e2e
-
-# Run all tiers sequentially and write target/qa-reports/qa-<timestamp>.md (plus latest.md)
-just qa-all
-```
-
-For headless E2E or manual testing without triggering the Wayland ScreenCast portal or PipeWire, both binaries support local QA flags:
-
-```bash
-quicstreamer-host --synthetic --no-relays --ticket-file /tmp/qs.ticket --width 640 --height 360 --fps 30
-quicstreamer-rx "$(cat /tmp/qs.ticket)" --no-relays --no-open --port 0
+just qa-fast     # fmt, strict clippy, check, unit + UI tests, dep purity
+just qa-net      # reliable stream framing, Standby <-> Live loopback, slow-viewer isolation
+just qa-tui      # golden TestBackend layout checks + real PTY interactive test
+just qa-gpu      # serialized hardware encoder matrix, hardware_, and opusenc_ tests
+just qa-e2e      # Playwright Chromium WebCodecs E2E
+just qa-kani     # formal verification of qs-proto framing & epoch math
+just qa-deny     # advisories, bans, licenses, and sources check
+just qa-mutants  # mutation testing on qs-proto core modules
 ```
 
 ## License

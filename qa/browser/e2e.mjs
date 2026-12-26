@@ -24,11 +24,56 @@ function hasExited(proc) {
 }
 
 function isCodecFallbackLog(logs) {
-  return /No encoder found for /i.test(stripAnsi(logs));
+  // Matches crates/qs-sender/src/main.rs: "No encoder for {}; falling back to {}"
+  return /No encoder (?:found )?for /i.test(stripAnsi(logs));
+}
+
+function escapeMdCell(text) {
+  return String(text)
+    .replace(/\r?\n|\r/g, " ")
+    .slice(0, 180)
+    .replaceAll("\\", "\\\\")
+    .replaceAll("|", "\\|");
+}
+
+function formatFailureDetail(err, { hostLogs = "", rxLogs = "", pageErrors = [], consoleErrors = [] } = {}) {
+  const parts = [err?.message || String(err)];
+  if (pageErrors.length > 0) parts.push(`Page errors: ${pageErrors.join(" | ")}`);
+  if (consoleErrors.length > 0) parts.push(`Console: ${consoleErrors.slice(-3).join(" | ")}`);
+  if (hostLogs) parts.push(`Host tail: ${stripAnsi(hostLogs).slice(-500)}`);
+  if (rxLogs) parts.push(`Rx tail: ${stripAnsi(rxLogs).slice(-300)}`);
+  return parts.join("\n");
+}
+
+function spawnHost(hostArgs, { tmpDir }) {
+  const cfgDir = path.join(tmpDir, "xdg-cfg");
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const logs = createTailBuffer(4096);
+  const proc = spawn(hostBin, hostArgs, {
+    env: { ...process.env, XDG_CONFIG_HOME: cfgDir },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  proc.stdout.on("data", (d) => logs.append(d));
+  proc.stderr.on("data", (d) => logs.append(d));
+  return { proc, getLogs: () => logs.get() };
+}
+
+async function openTrackedPage(browser) {
+  const pageErrors = [];
+  const consoleErrors = [];
+  const page = await browser.newPage({ viewport: { width: 1024, height: 720 } });
+  page.on("pageerror", (e) => pageErrors.push(e.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error" || msg.type() === "warning") {
+      consoleErrors.push(`[${msg.type()}] ${msg.text()}`);
+    }
+  });
+  return { page, pageErrors, consoleErrors };
 }
 
 function isMissingEncoderLog(logs) {
-  return /no.*encoder|not found|unavailable/i.test(stripAnsi(logs));
+  // Matches exact host error strings in crates/qs-sender/src/main.rs:758,765.
+  return /no supported GStreamer video encoders found|No encoder (?:found )?for /i.test(stripAnsi(logs));
 }
 
 async function waitForFileContent(filePath, timeoutMs = 10_000, proc = null) {
@@ -224,27 +269,30 @@ async function runScenario(browser, { codec, withAudio, browserSupport }) {
   ];
   if (!withAudio) hostArgs.push("--no-audio");
 
+  let host = null;
   let hostProc = null;
+  let hostLogs = "";
   let rx = null;
   let page = null;
-  let hostLogs = "";
-  const pageErrors = [];
-  const consoleErrors = [];
+  let pageErrors = [];
+  let consoleErrors = [];
 
   try {
-    hostProc = spawn(hostBin, hostArgs, { stdio: ["ignore", "pipe", "pipe"] });
-    hostProc.stdout.on("data", (d) => { hostLogs += d.toString("utf8"); });
-    hostProc.stderr.on("data", (d) => { hostLogs += d.toString("utf8"); });
+    host = spawnHost(hostArgs, { tmpDir });
+    hostProc = host.proc;
+    hostLogs = "";
 
     let ticket;
     try {
       ticket = await waitForFileContent(ticketFile, 12_000, hostProc);
     } catch (err) {
+      hostLogs = host.getLogs();
       if ((codec === "av1" || codec === "h265") && isMissingEncoderLog(hostLogs)) {
         return { codec, withAudio, status: "SKIP", notes: `Host lacks ${codec} encoder` };
       }
       throw new Error(`${err.message}\nHost logs:\n${hostLogs}`);
     }
+    hostLogs = host.getLogs();
     if (isCodecFallbackLog(hostLogs)) {
       if (codec === "av1" || codec === "h265") {
         return { codec, withAudio, status: "SKIP", notes: `Host lacks ${codec} encoder` };
@@ -255,13 +303,7 @@ async function runScenario(browser, { codec, withAudio, browserSupport }) {
     rx = spawnReceiver(ticket, `E2E-${codec}`);
     const url = await waitForReceiverUrl(rx.proc, 10_000);
 
-    page = await browser.newPage({ viewport: { width: 1024, height: 720 } });
-    page.on("pageerror", (e) => pageErrors.push(e.message));
-    page.on("console", (msg) => {
-      if (msg.type() === "error" || msg.type() === "warning") {
-        consoleErrors.push(`[${msg.type()}] ${msg.text()}`);
-      }
-    });
+    ({ page, pageErrors, consoleErrors } = await openTrackedPage(browser));
 
     await page.goto(url, { waitUntil: "domcontentloaded" });
 
@@ -281,13 +323,16 @@ async function runScenario(browser, { codec, withAudio, browserSupport }) {
 
     // Verify stats HUD updates (fps > 0, recv > 0, viewers === 1, direct path).
     await page.waitForFunction(
-      () => {
+      (wantAudio) => {
         const fps = parseInt(document.getElementById("st-fps")?.textContent || "0", 10);
         const recv = parseFloat(document.getElementById("st-recv")?.textContent || "0");
         const viewers = document.getElementById("st-viewers")?.textContent || "";
-        return fps > 0 && recv > 0 && viewers.trim() === "1";
+        const pathTxt = document.getElementById("st-path")?.textContent || "";
+        const audioTxt = document.getElementById("st-audio")?.textContent || "";
+        const audioOk = !wantAudio || (/kHz/i.test(audioTxt) && !/off|error|waiting|starting/i.test(audioTxt));
+        return fps > 0 && recv > 0 && viewers.trim() === "1" && /direct/i.test(pathTxt) && audioOk;
       },
-      null,
+      withAudio,
       { timeout: 10_000 }
     );
 
@@ -304,7 +349,7 @@ async function runScenario(browser, { codec, withAudio, browserSupport }) {
 
     const expectedLabel = codecDisplayName(codec);
     if (hud.codec.trim() !== expectedLabel) {
-      if ((codec === "av1" || codec === "h265") && isCodecFallbackLog(hostLogs)) {
+      if ((codec === "av1" || codec === "h265") && isCodecFallbackLog(host.getLogs())) {
         return { codec, withAudio, status: "SKIP", notes: `Host lacks ${codec} encoder` };
       }
       throw new Error(`Expected HUD codec ${expectedLabel}, got ${JSON.stringify(hud.codec)}`);
@@ -312,7 +357,7 @@ async function runScenario(browser, { codec, withAudio, browserSupport }) {
     if (hud.audioError) {
       throw new Error(`Audio unlock banner entered error state: ${JSON.stringify(hud)}`);
     }
-    if (withAudio && /off|error/i.test(hud.audio)) {
+    if (withAudio && (!/kHz/i.test(hud.audio) || /off|error|waiting|starting/i.test(hud.audio))) {
       throw new Error(`Expected active audio in HUD, got: ${JSON.stringify(hud)}`);
     }
     if (!withAudio && !/off|—/i.test(hud.audio)) {
@@ -339,6 +384,7 @@ async function runScenario(browser, { codec, withAudio, browserSupport }) {
       null,
       { timeout: 12_000 }
     );
+    await waitForMovingCanvas(page, 640, 360);
 
     if (pageErrors.length > 0) {
       throw new Error(`Page errors: ${pageErrors.join(" | ")}`);
@@ -359,7 +405,12 @@ async function runScenario(browser, { codec, withAudio, browserSupport }) {
       codec,
       withAudio,
       status: "FAIL",
-      notes: `${err.message}${pageErrors.length ? ` | pageErrors=${pageErrors.join("; ")}` : ""}${consoleErrors.length ? ` | console=${consoleErrors.join(" | ")}` : ""}\nHost tail: ${hostLogs.slice(-400)}\nRx tail: ${rx ? rx.getLogs().slice(-400) : ""}`,
+      notes: formatFailureDetail(err, {
+        hostLogs: host ? host.getLogs() : hostLogs,
+        rxLogs: rx ? rx.getLogs() : "",
+        pageErrors,
+        consoleErrors,
+      }),
     };
   } finally {
     if (page) await page.close().catch(() => {});
@@ -596,48 +647,45 @@ async function waitForLogText(getLogs, needle, timeoutMs = 8_000) {
   throw new Error(`Timed out waiting for PTY text ${JSON.stringify(needle)}`);
 }
 
-async function runMidstreamCodecNegotiationScenario(browser, browserSupport) {
+async function runIncompatibleRejectionScenario(browser, browserSupport) {
   const candidatePairs = [
     ["av1", "h264"],
     ["h264", "vp9"],
     ["av1", "vp9"],
   ].filter(([p, f]) => browserSupport[p] && browserSupport[f]);
-
   if (candidatePairs.length === 0) {
     return {
-      codec: "midstream-negotiate",
-      withAudio: true,
+      codec: "incompatible-reject",
+      withAudio: false,
       status: "SKIP",
-      notes: "Need at least 2 browser-supported codecs for downgrade/upgrade test",
+      notes: "Need at least 2 browser-supported codecs for rejection test",
     };
   }
 
-  let selectedPair = null;
-  let hostProc = null;
-  let rx1 = null;
-  let rx2 = null;
-  let page1 = null;
-  let page2 = null;
-  let getHostLogs = () => "";
-  const pageErrors = [];
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qs-e2e-neg-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qs-e2e-rej-"));
   const cfgDir = path.join(tmpDir, "xdg-cfg");
   fs.mkdirSync(cfgDir, { recursive: true });
   const ticketFile = path.join(tmpDir, "host.ticket");
 
+  let host = null;
+  let hostProc = null;
+  let rx = null;
+  let page = null;
+  let pageErrors = [];
+  let consoleErrors = [];
+  let hostLogs = "";
   try {
+    let chosen = null;
     let ticket = null;
     for (const pair of candidatePairs) {
-      let attemptLogs = "";
-      getHostLogs = () => attemptLogs;
       if (fs.existsSync(ticketFile)) fs.unlinkSync(ticketFile);
       const [primary] = pair;
-      hostProc = spawn(
-        hostBin,
+      host = spawnHost(
         [
           "--synthetic",
           "--no-tui",
           "--no-relays",
+          "--no-audio",
           "--codec",
           primary,
           "--width",
@@ -649,63 +697,43 @@ async function runMidstreamCodecNegotiationScenario(browser, browserSupport) {
           "--ticket-file",
           ticketFile,
         ],
-        { env: { ...process.env, XDG_CONFIG_HOME: cfgDir }, stdio: ["ignore", "pipe", "pipe"] }
+        { tmpDir }
       );
-      hostProc.stdout.on("data", (d) => { attemptLogs += d.toString("utf8"); });
-      hostProc.stderr.on("data", (d) => { attemptLogs += d.toString("utf8"); });
+      hostProc = host.proc;
       try {
         ticket = await waitForFileContent(ticketFile, 12_000, hostProc);
       } catch (err) {
+        hostLogs = host.getLogs();
         await stopProcess(hostProc);
         hostProc = null;
-        if (isMissingEncoderLog(attemptLogs)) continue;
-        throw new Error(`${err.message}\nHost logs:\n${attemptLogs}`);
+        if (isMissingEncoderLog(hostLogs)) continue;
+        throw err;
       }
-      if (isCodecFallbackLog(attemptLogs)) {
+      hostLogs = host.getLogs();
+      if (isCodecFallbackLog(hostLogs)) {
         await stopProcess(hostProc);
         hostProc = null;
         continue;
       }
-      selectedPair = pair;
+      chosen = pair;
       break;
     }
-
-    if (!selectedPair || !ticket) {
+    if (!chosen || !ticket) {
       return {
-        codec: "midstream-negotiate",
-        withAudio: true,
+        codec: "incompatible-reject",
+        withAudio: false,
         status: "SKIP",
-        notes: "Host lacks encoder pair for negotiation test",
+        notes: "Host lacks runnable encoder pair",
       };
     }
-
-    const [primary, fallback] = selectedPair;
+    const [primary, other] = chosen;
     const primaryLabel = codecDisplayName(primary);
-    const fallbackLabel = codecDisplayName(fallback);
 
-    rx1 = spawnReceiver(ticket, "NegPrimary");
-    const url1 = await waitForReceiverUrl(rx1.proc, 10_000);
-    page1 = await browser.newPage({ viewport: { width: 1024, height: 720 } });
-    page1.on("pageerror", (e) => pageErrors.push(`p1:${e.message}`));
-    await page1.goto(url1, { waitUntil: "domcontentloaded" });
-
-    await page1.waitForFunction(
-      (expected) =>
-        (document.getElementById("status-badge")?.textContent || "").includes("Connected") &&
-        (document.getElementById("st-codec")?.textContent || "").trim() === expected &&
-        (document.getElementById("st-viewers")?.textContent || "").trim() === "1",
-      primaryLabel,
-      { timeout: 15_000 }
-    );
-    await waitForMovingCanvas(page1, 640, 360);
-
-    // Connect Viewer 2 restricted solely to `fallback` codec.
-    rx2 = spawnReceiver(ticket, "NegFallback");
-    const url2 = await waitForReceiverUrl(rx2.proc, 10_000);
-    page2 = await browser.newPage({ viewport: { width: 1024, height: 720 } });
-    page2.on("pageerror", (e) => pageErrors.push(`p2:${e.message}`));
-    const allowedPrefixes = codecPrefixes(fallback);
-    await page2.addInitScript((prefixes) => {
+    rx = spawnReceiver(ticket, "IncompatibleViewer");
+    const url = await waitForReceiverUrl(rx.proc, 10_000);
+    ({ page, pageErrors, consoleErrors } = await openTrackedPage(browser));
+    const allowedPrefixes = codecPrefixes(other);
+    await page.addInitScript((prefixes) => {
       const orig = VideoDecoder.isConfigSupported.bind(VideoDecoder);
       VideoDecoder.isConfigSupported = async (cfg) => {
         const c = (cfg && cfg.codec) || "";
@@ -715,82 +743,52 @@ async function runMidstreamCodecNegotiationScenario(browser, browserSupport) {
         return orig(cfg);
       };
     }, allowedPrefixes);
-    await page2.goto(url2, { waitUntil: "domcontentloaded" });
+    await page.goto(url, { waitUntil: "domcontentloaded" });
 
-    // Both viewers should downgrade to `fallback` with 2 viewers and live moving video.
-    await Promise.all([
-      page1.waitForFunction(
-        (expected) =>
-          (document.getElementById("st-codec")?.textContent || "").trim() === expected &&
-          (document.getElementById("st-viewers")?.textContent || "").trim() === "2",
-        fallbackLabel,
-        { timeout: 15_000 }
-      ),
-      page2.waitForFunction(
-        (expected) =>
-          (document.getElementById("status-badge")?.textContent || "").includes("Connected") &&
-          (document.getElementById("st-codec")?.textContent || "").trim() === expected &&
-          (document.getElementById("st-viewers")?.textContent || "").trim() === "2",
-        fallbackLabel,
-        { timeout: 15_000 }
-      ),
-    ]);
-    await waitForMovingCanvas(page1, 640, 360);
-    await waitForMovingCanvas(page2, 640, 360);
-
-    // Disconnect Viewer 2 -> Viewer 1 should auto-upgrade back to `primary`.
-    await page2.click("#connect-btn");
-    await page2.close();
-    page2 = null;
-    await stopProcess(rx2.proc);
-    rx2 = null;
-
-    await page1.waitForFunction(
-      (expected) =>
-        (document.getElementById("st-codec")?.textContent || "").trim() === expected &&
-        (document.getElementById("st-viewers")?.textContent || "").trim() === "1",
+    await page.waitForFunction(
+      (expected) => {
+        const badge = document.getElementById("status-badge")?.textContent || "";
+        return /rejected/i.test(badge) && badge.includes(expected);
+      },
       primaryLabel,
-      { timeout: 15_000 }
+      { timeout: 12_000 }
     );
-    await waitForMovingCanvas(page1, 640, 360);
-
     if (pageErrors.length > 0) {
       throw new Error(`Page errors: ${pageErrors.join(" | ")}`);
     }
-
     return {
-      codec: "midstream-negotiate",
-      withAudio: true,
+      codec: "incompatible-reject",
+      withAudio: false,
       status: "PASS",
-      notes: `${primaryLabel} -> ${fallbackLabel} -> ${primaryLabel}, both moving, reconnect/upgrade=OK`,
+      notes: `viewer supporting only ${codecDisplayName(other)} rejected from ${primaryLabel} stream`,
     };
   } catch (err) {
-    if (page1) {
-      await page1.screenshot({ path: path.join(reportDir, "browser-failure-midstream-negotiate-p1.png") }).catch(() => {});
-    }
-    if (page2) {
-      await page2.screenshot({ path: path.join(reportDir, "browser-failure-midstream-negotiate-p2.png") }).catch(() => {});
+    if (page) {
+      await page.screenshot({ path: path.join(reportDir, "browser-failure-incompatible-reject.png") }).catch(() => {});
     }
     return {
-      codec: "midstream-negotiate",
-      withAudio: true,
+      codec: "incompatible-reject",
+      withAudio: false,
       status: "FAIL",
-      notes: `${err.message}\nHost tail: ${getHostLogs().slice(-400)}\nRx1 tail: ${rx1 ? rx1.getLogs().slice(-300) : ""}\nRx2 tail: ${rx2 ? rx2.getLogs().slice(-300) : ""}`,
+      notes: formatFailureDetail(err, {
+        hostLogs: host ? host.getLogs() : hostLogs,
+        rxLogs: rx ? rx.getLogs() : "",
+        pageErrors,
+        consoleErrors,
+      }),
     };
   } finally {
-    if (page2) await page2.close().catch(() => {});
-    if (page1) await page1.close().catch(() => {});
-    await stopProcess(rx2?.proc);
-    await stopProcess(rx1?.proc);
+    if (page) await page.close().catch(() => {});
+    await stopProcess(rx?.proc);
     await stopProcess(hostProc);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-async function runMidstreamHostControlsScenario(browser, browserSupport) {
+async function runStandbyReconfigureRestartScenario(browser, browserSupport) {
   if (!hasPython3()) {
     return {
-      codec: "midstream-controls",
+      codec: "standby-restart",
       withAudio: true,
       status: "SKIP",
       notes: "python3 unavailable for PTY host bridge",
@@ -799,13 +797,13 @@ async function runMidstreamHostControlsScenario(browser, browserSupport) {
   const supportedKeys = ["h264", "av1", "vp9"].filter((k) => browserSupport[k]);
   if (supportedKeys.length === 0) {
     return {
-      codec: "midstream-controls",
+      codec: "standby-restart",
       withAudio: true,
       status: "SKIP",
       notes: "No supported browser video codec",
     };
   }
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qs-e2e-ctrl-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qs-e2e-standby-"));
   const cfgDir = path.join(tmpDir, "xdg-cfg");
   fs.mkdirSync(cfgDir, { recursive: true });
   const ticketFile = path.join(tmpDir, "host.ticket");
@@ -814,14 +812,15 @@ async function runMidstreamHostControlsScenario(browser, browserSupport) {
   let rx = null;
   let page = null;
   let getHostLogs = () => "";
-  const pageErrors = [];
+  let pageErrors = [];
+  let consoleErrors = [];
 
   try {
     let primary = null;
     let ticket = null;
     for (const candidate of supportedKeys) {
-      let attemptLogs = "";
-      getHostLogs = () => attemptLogs;
+      const attemptLogs = createTailBuffer(4096);
+      getHostLogs = () => attemptLogs.get();
       if (fs.existsSync(ticketFile)) fs.unlinkSync(ticketFile);
       host = spawnHostInPty(
         [
@@ -830,44 +829,32 @@ async function runMidstreamHostControlsScenario(browser, browserSupport) {
           "--codec",
           candidate,
           "--width",
-          "1280",
+          "640",
           "--height",
-          "720",
+          "360",
           "--fps",
           "30",
-          "--bitrate-mode",
-          "abr",
-          "--start-bitrate",
-          "6000",
-          "--min-bitrate",
-          "1500",
-          "--max-bitrate",
-          "14000",
+          "--bitrate",
+          "4000",
           "--ticket-file",
           ticketFile,
         ],
         { ...process.env, XDG_CONFIG_HOME: cfgDir },
-        220,
+        140,
         36
       );
-      host.proc.stdout.on("data", (d) => { attemptLogs += d.toString("utf8"); });
-      host.proc.stderr.on("data", (d) => { attemptLogs += d.toString("utf8"); });
-
+      host.proc.stdout.on("data", (d) => attemptLogs.append(d));
+      host.proc.stderr.on("data", (d) => attemptLogs.append(d));
       try {
         ticket = await waitForFileContent(ticketFile, 12_000, host.proc);
-        // Wait for footer row ("[?] Help") drawn strictly after Controls and Logs panes.
-        // At cols=220, all 3 unavailable codec subtitle entries (max 70 cells) fit unclipped.
-        await waitForLogText(() => attemptLogs, "[?] Help", 8_000);
+        await waitForLogText(() => attemptLogs.get(), "STANDBY", 8_000);
       } catch (err) {
         await stopProcess(host.proc, 6_000);
         host = null;
-        if (isMissingEncoderLog(attemptLogs)) continue;
-        throw new Error(`${err.message}\nHost logs:\n${stripAnsi(attemptLogs).slice(-500)}`);
+        if (isMissingEncoderLog(attemptLogs.get())) continue;
+        throw err;
       }
-      if (
-        isCodecFallbackLog(attemptLogs) ||
-        stripAnsi(attemptLogs).includes(`${codecDisplayName(candidate)}: no host encoder`)
-      ) {
+      if (isCodecFallbackLog(attemptLogs.get())) {
         await stopProcess(host.proc, 6_000);
         host = null;
         continue;
@@ -877,163 +864,106 @@ async function runMidstreamHostControlsScenario(browser, browserSupport) {
     }
     if (!primary || !ticket) {
       return {
-        codec: "midstream-controls",
+        codec: "standby-restart",
         withAudio: true,
         status: "SKIP",
-        notes: "Host lacks runnable encoder for browser-supported codecs",
+        notes: "Host lacks runnable encoder",
       };
     }
-    const primaryLabel = codecDisplayName(primary);
 
-    rx = spawnReceiver(ticket, "CtrlE2EViewer");
+    rx = spawnReceiver(ticket, "StandbyViewer");
     const url = await waitForReceiverUrl(rx.proc, 10_000);
-    page = await browser.newPage({ viewport: { width: 1024, height: 720 } });
-    page.on("pageerror", (e) => pageErrors.push(e.message));
+    ({ page, pageErrors, consoleErrors } = await openTrackedPage(browser));
     await page.goto(url, { waitUntil: "domcontentloaded" });
 
+    // 1. Viewer connects in Standby.
     await page.waitForFunction(
-      () =>
-        (document.getElementById("status-badge")?.textContent || "").includes("Connected") &&
-        (document.getElementById("st-res")?.textContent || "").includes("1280x720 @ 30") &&
-        (document.getElementById("st-viewers")?.textContent || "").trim() === "1" &&
-        !/off|error/i.test(document.getElementById("st-audio")?.textContent || ""),
+      () => /standby/i.test(document.getElementById("status-badge")?.textContent || ""),
+      null,
+      { timeout: 12_000 }
+    );
+
+    // 2. Host presses 's' -> Live video flows.
+    sendKeys(host, "s");
+    await page.waitForFunction(
+      () => {
+        const badge = document.getElementById("status-badge")?.textContent || "";
+        const res = document.getElementById("st-res")?.textContent || "";
+        return badge.includes("Connected") && res.includes("640x360");
+      },
       null,
       { timeout: 15_000 }
     );
-    const initialCodecLabel = await page.evaluate(() =>
-      (document.getElementById("st-codec")?.textContent || "").trim()
-    );
-    if (initialCodecLabel !== primaryLabel) {
-      throw new Error(
-        `Expected initial HUD codec ${primaryLabel}, got ${JSON.stringify(initialCodecLabel)}`
-      );
-    }
-    await waitForMovingCanvas(page, 1280, 720);
-    await waitForLogText(getHostLogs, "CtrlE2EViewer", 8_000);
+    await waitForMovingCanvas(page, 640, 360);
 
-    // 1. Audio mute -> unmute.
+    // 3. Soft mute toggle ON then OFF with 'm'.
     sendKeys(host, "m");
     await page.waitForFunction(
-      () => (document.getElementById("st-audio")?.textContent || "").trim() === "Off",
+      () => /muted by host/i.test(document.getElementById("st-audio")?.textContent || ""),
       null,
       { timeout: 8_000 }
     );
     sendKeys(host, "m");
+    await page.waitForFunction(
+      () => !/muted by host/i.test(document.getElementById("st-audio")?.textContent || ""),
+      null,
+      { timeout: 8_000 }
+    );
+
+    // 4. Stop back to Standby with 'x' (same ticket).
+    sendKeys(host, "x");
+    await page.waitForFunction(
+      () => /standby/i.test(document.getElementById("status-badge")?.textContent || ""),
+      null,
+      { timeout: 10_000 }
+    );
+
+    // 5. Reconfigure bitrate/FPS while in Setup on the same ticket (Down x5 -> Bitrate, Right -> next preset).
+    sendKeys(host, "\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[C");
+    await sleep(150);
+    const ticketAfter = fs.readFileSync(ticketFile, "utf8").trim();
+    if (ticketAfter !== ticket) {
+      throw new Error("Ticket changed across Stop -> Reconfigure -> Restart");
+    }
+
+    // 6. Restart streaming on the same ticket with 's' -> video resumes at reconfigured 6.00 Mbps.
+    sendKeys(host, "s");
     await page.waitForFunction(
       () => {
-        const audio = document.getElementById("st-audio")?.textContent || "";
-        const err = document.getElementById("audio-unlock-btn")?.classList.contains("error") || false;
-        return !err && audio.trim() !== "" && !/off|error/i.test(audio);
+        const badge = document.getElementById("status-badge")?.textContent || "";
+        const res = document.getElementById("st-res")?.textContent || "";
+        const br = document.getElementById("st-host-br")?.textContent || "";
+        return badge.includes("Connected") && res.includes("640x360") && br.includes("6.00 Mbps");
       },
       null,
-      { timeout: 8_000 }
-    );
-
-    // 2. Bitrate mode ABR -> Fixed & 4500 kbps (row 0 -> 5 -> 6).
-    sendKeys(host, "jjjjj");
-    await sleep(80);
-    sendKeys(host, "+");
-    await sleep(120);
-    sendKeys(host, "j");
-    await sleep(80);
-    sendKeys(host, "\r");
-    await waitForLogText(getHostLogs, "Set Fixed Video Bitrate", 6_000);
-    sendKeys(host, "\x7f".repeat(8) + "4500\r");
-    await page.waitForFunction(
-      () => (document.getElementById("st-host-br")?.textContent || "").trim() === "4.50 Mbps",
-      null,
-      { timeout: 8_000 }
-    );
-
-    // 3. Resolution 1280x720 -> 640x360 (row 6 -> 7).
-    sendKeys(host, "j");
-    await sleep(80);
-    sendKeys(host, "\r");
-    await waitForLogText(getHostLogs, "Set Max Resolution Cap", 6_000);
-    sendKeys(host, "\x7f".repeat(12) + "640x360\r");
-    await page.waitForFunction(
-      () => (document.getElementById("st-res")?.textContent || "").includes("640x360 @ 30"),
-      null,
-      { timeout: 12_000 }
+      { timeout: 15_000 }
     );
     await waitForMovingCanvas(page, 640, 360);
-
-    // 4. FPS 30 -> 60 (row 7 -> 8).
-    sendKeys(host, "j");
-    await sleep(80);
-    sendKeys(host, "+");
-    await page.waitForFunction(
-      () => (document.getElementById("st-res")?.textContent || "").includes("640x360 @ 60"),
-      null,
-      { timeout: 12_000 }
-    );
-    await waitForMovingCanvas(page, 640, 360);
-
-    // 5. Codec switch (row 8 -> 0) when >= 2 browser-supported codecs exist.
-    let codecStep = { state: "skipped", reason: "only 1 browser codec" };
-    let switchedFromLabel = primaryLabel;
-    if (supportedKeys.length >= 2) {
-      switchedFromLabel =
-        (await page.evaluate(() =>
-          (document.getElementById("st-codec")?.textContent || "").trim()
-        )) || primaryLabel;
-      sendKeys(host, "kkkkkkkk");
-      await sleep(80);
-      const logsBefore = getHostLogs().length;
-      sendKeys(host, "+");
-      let waitedSwitch = false;
-      try {
-        await page.waitForFunction(
-          (oldLabel) => {
-            const c = (document.getElementById("st-codec")?.textContent || "").trim();
-            return c !== "" && c !== "—" && c !== oldLabel;
-          },
-          switchedFromLabel,
-          { timeout: 12_000 }
-        );
-        waitedSwitch = true;
-      } catch (err) {
-        const recent = stripAnsi(getHostLogs().slice(logsBefore));
-        if (/No other codec supported/i.test(recent)) {
-          codecStep = { state: "skipped", reason: "no other common codec" };
-        } else {
-          throw err;
-        }
-      }
-      if (waitedSwitch) {
-        await waitForMovingCanvas(page, 640, 360);
-        const to = await page.evaluate(() =>
-          (document.getElementById("st-codec")?.textContent || "").trim()
-        );
-        codecStep = { state: "switched", to };
-      }
-    }
 
     sendKeys(host, "q");
     if (pageErrors.length > 0) {
       throw new Error(`Page errors: ${pageErrors.join(" | ")}`);
     }
-
-    const codecNote =
-      codecStep.state === "switched"
-        ? `${switchedFromLabel}->${codecStep.to}`
-        : `codecSwitch=SKIP(${codecStep.reason})`;
-
     return {
-      codec: "midstream-controls",
+      codec: "standby-restart",
       withAudio: true,
       status: "PASS",
-      notes: `mute/unmute=OK, fixed=4.50Mbps, 1280x720@30 -> 640x360@60, ${codecNote}`,
+      notes: "Standby -> Live -> mute/unmute -> Standby -> Reconfigure (4->6 Mbps) -> Restart on same ticket=OK",
     };
   } catch (err) {
     if (page) {
-      await page.screenshot({ path: path.join(reportDir, "browser-failure-midstream-controls.png") }).catch(() => {});
+      await page.screenshot({ path: path.join(reportDir, "browser-failure-standby-restart.png") }).catch(() => {});
     }
     return {
-      codec: "midstream-controls",
+      codec: "standby-restart",
       withAudio: true,
       status: "FAIL",
-      notes: `${err.message}\nHost tail: ${stripAnsi(getHostLogs()).slice(-500)}\nRx tail: ${rx ? rx.getLogs().slice(-300) : ""}`,
+      notes: formatFailureDetail(err, {
+        hostLogs: getHostLogs(),
+        rxLogs: rx ? rx.getLogs() : "",
+        pageErrors,
+        consoleErrors,
+      }),
     };
   } finally {
     if (page) await page.close().catch(() => {});
@@ -1072,13 +1002,13 @@ async function main() {
       console.log(`[${r.status}] ${sc.codec} (audio=${sc.withAudio}): ${r.notes.split("\n")[0]}`);
     }
 
-    const negRes = await runMidstreamCodecNegotiationScenario(browser, browserSupport);
-    results.push(negRes);
-    console.log(`[${negRes.status}] ${negRes.codec}: ${negRes.notes.split("\n")[0]}`);
+    const rejRes = await runIncompatibleRejectionScenario(browser, browserSupport);
+    results.push(rejRes);
+    console.log(`[${rejRes.status}] ${rejRes.codec}: ${rejRes.notes.split("\n")[0]}`);
 
-    const ctrlRes = await runMidstreamHostControlsScenario(browser, browserSupport);
-    results.push(ctrlRes);
-    console.log(`[${ctrlRes.status}] ${ctrlRes.codec}: ${ctrlRes.notes.split("\n")[0]}`);
+    const standbyRes = await runStandbyReconfigureRestartScenario(browser, browserSupport);
+    results.push(standbyRes);
+    console.log(`[${standbyRes.status}] ${standbyRes.codec}: ${standbyRes.notes.split("\n")[0]}`);
   } finally {
     await browser.close();
   }
@@ -1089,7 +1019,7 @@ async function main() {
     "| Codec | Audio | Status | Notes |",
     "| --- | --- | --- | --- |",
     ...results.map(
-      (r) => `| \`${r.codec}\` | ${r.withAudio ? "Opus" : "Off"} | **${r.status}** | ${r.notes.replaceAll("\n", " ").slice(0, 180)} |`
+      (r) => `| \`${r.codec}\` | ${r.withAudio ? "Opus" : "Off"} | **${r.status}** | ${escapeMdCell(r.notes)} |`
     ),
   ];
   const md = lines.join("\n");

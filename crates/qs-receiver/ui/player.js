@@ -1,19 +1,64 @@
 (() => {
-  const MAX_AUDIO_DECODE_QUEUE = 12;
-  const MAX_VIDEO_DECODE_QUEUE = 2;
+  const MAX_AUDIO_DECODE_QUEUE = 24;
+  const MAX_VIDEO_DECODE_QUEUE = 8;
   const MAX_DECODER_RETRIES = 5;
   const DECODER_RETRY_WINDOW_MS = 5000;
   const DECODER_RETRY_DELAY_MS = 250;
 
-  function parseTicketFromHash(hash) {
-    if (!hash || !hash.startsWith("#")) return null;
-    try {
-      const params = new URLSearchParams(hash.slice(1));
-      const t = params.get("ticket");
-      return t && t.trim() ? t.trim() : null;
-    } catch (_) {
-      return null;
+  // Three-state fail-closed fragment parser:
+  // - Absent / empty / no ticket key -> { state: "absent", value: null }
+  // - Duplicate, invalid percent-encoding, empty, or missing qst1_ prefix -> { state: "invalid", value: null }
+  // - Exactly one valid qst1_ ticket -> { state: "valid", value: ticket }
+  function parseTicketStateFromHash(hash) {
+    if (!hash || !hash.startsWith("#")) return { state: "absent", value: null };
+    const body = hash.slice(1);
+    if (!body) return { state: "absent", value: null };
+    const matches = [];
+    for (const part of body.split("&")) {
+      if (!part) continue;
+      const eq = part.indexOf("=");
+      const rawKey = eq === -1 ? part : part.slice(0, eq);
+      const rawVal = eq === -1 ? "" : part.slice(eq + 1);
+      let key;
+      try {
+        key = decodeURIComponent(rawKey);
+      } catch (_) {
+        return { state: "invalid", value: null };
+      }
+      if (key === "ticket") {
+        let val;
+        try {
+          val = decodeURIComponent(rawVal);
+        } catch (_) {
+          return { state: "invalid", value: null };
+        }
+        matches.push(val);
+      }
     }
+    if (matches.length === 0) return { state: "absent", value: null };
+    if (matches.length !== 1) return { state: "invalid", value: null };
+    const trimmed = matches[0].trim();
+    if (!trimmed || !trimmed.startsWith("qst1_")) {
+      return { state: "invalid", value: null };
+    }
+    return { state: "valid", value: trimmed };
+  }
+
+  function parseSessionEpoch(value) {
+    return Number.isInteger(value) && value >= 0 && value <= 0xffff
+      ? value
+      : null;
+  }
+
+  function shouldHandleShortcut(e) {
+    if (!e || e.ctrlKey || e.metaKey || e.altKey) return false;
+    const t = e.target;
+    if (t) {
+      const tag = typeof t.tagName === "string" ? t.tagName.toUpperCase() : "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return false;
+      if (t.isContentEditable) return false;
+    }
+    return true;
   }
 
   function computeFps(frameCount, elapsedMs) {
@@ -199,7 +244,9 @@
   // Expose pure helpers for Node unit testing without affecting browsers.
   if (typeof globalThis !== "undefined" && typeof document === "undefined") {
     globalThis.__qsPlayerHelpers = {
-      parseTicketFromHash,
+      parseTicketStateFromHash,
+      parseSessionEpoch,
+      shouldHandleShortcut,
       computeFps,
       consumeVideoFrame,
       consumeAudioData,
@@ -237,7 +284,7 @@
   let lastStatusMessage = "Disconnected";
   let lastPathKind = null;
   let lastErrorText = null;
-  let supportedVideo = ["h264"];
+  let supportedVideo = [];
   let supportedAudio = [];
 
   let videoDecoder = null;
@@ -246,11 +293,14 @@
   let videoRetryTimer = null;
   let videoRetryTimestamps = [];
   let currentVideoCodecString = null;
+  let currentVideoEpoch = null;
   let awaitingKeyframe = true;
   let pendingFrame = null;
   let framesDecodedInWindow = 0;
   let lastFpsTick = performance.now();
   let lastResolution = "—";
+  let lastConfiguredWidth = null;
+  let lastConfiguredHeight = null;
   let lastConfiguredFps = null;
   let lastFps = 0;
 
@@ -277,10 +327,12 @@
   // Explicit 3-state banner mode: "hidden" | "unlock" | "error"
   let audioBannerMode = "hidden";
   let muted = false;
+  let hostAudioMuted = false;
 
   function canDisconnect() {
     return (
       connectionState === "connected" ||
+      connectionState === "standby" ||
       connectionState === "connecting" ||
       connectionState === "reconnecting"
     );
@@ -301,9 +353,27 @@
     }
   }
 
+  function resetStatsHud() {
+    lastFps = 0;
+    for (const id of [
+      "st-fps",
+      "st-rtt",
+      "st-recv",
+      "st-host-br",
+      "st-viewers",
+      "st-dropped",
+    ]) {
+      const el = $(id);
+      if (el) el.textContent = "—";
+    }
+  }
+
   function resetVideoHud() {
     lastResolution = "—";
+    lastConfiguredWidth = null;
+    lastConfiguredHeight = null;
     lastConfiguredFps = null;
+    currentVideoEpoch = null;
     renderResolutionHud();
     const codecEl = $("st-codec");
     if (codecEl) {
@@ -328,15 +398,20 @@
   function setStatus(state, message) {
     connectionState = state;
     lastStatusMessage = message;
-    if (state === "connected") {
+    if (state !== "error") {
       lastErrorText = null;
-    } else {
+    }
+    if (state !== "connected") {
       resetPathHud();
-      if (state === "disconnected") {
-        lastErrorText = null;
-      }
     }
     renderStatusBadge();
+  }
+
+  function clearCanvas() {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   }
 
   function setDecoderError(message) {
@@ -349,6 +424,20 @@
       lastErrorText = null;
       renderStatusBadge();
     }
+  }
+
+  function resetToOverlayView(headingText) {
+    teardownMedia();
+    clearCanvas();
+    hostAudioMuted = false;
+    syncAudioUnlockBanner();
+    emptyState.classList.remove("hidden");
+    const heading = emptyState.querySelector ? emptyState.querySelector("h1") : null;
+    if (heading) heading.textContent = headingText;
+  }
+
+  function enterStandbyView() {
+    resetToOverlayView("Host is in Standby");
   }
 
   function clearRetryTimers() {
@@ -408,7 +497,7 @@
         }
       }
     }
-    if (vCaps.length > 0) supportedVideo = vCaps;
+    supportedVideo = vCaps;
 
     const aCaps = [];
     audioNeedsOpusHead = false;
@@ -469,7 +558,10 @@
     }
     closePendingFrame();
     currentVideoCodecString = null;
+    currentVideoEpoch = null;
     videoDecoderConfig = null;
+    lastConfiguredWidth = null;
+    lastConfiguredHeight = null;
     awaitingKeyframe = true;
   }
 
@@ -506,6 +598,7 @@
     audioWorkletStats = null;
     resetVideoHud();
     resetPathHud();
+    resetStatsHud();
     framesDecodedInWindow = 0;
     renderAudioHud();
   }
@@ -519,6 +612,7 @@
           canvas.width = f.displayWidth;
           canvas.height = f.displayHeight;
           lastResolution = `${f.displayWidth}x${f.displayHeight}`;
+          renderResolutionHud();
         }
         ctx.drawImage(f, 0, 0, canvas.width, canvas.height);
         emptyState.classList.add("hidden");
@@ -574,19 +668,36 @@
       setDecoderError("WebCodecs not supported in this browser");
       return;
     }
+    const nextEpoch = parseSessionEpoch(cfg.session_epoch);
     if (
       videoDecoder &&
       currentVideoCodecString === cfg.codec_string &&
       videoDecoder.state === "configured"
     ) {
+      const epochChanged =
+        nextEpoch !== null && currentVideoEpoch !== nextEpoch;
+      const dimsChanged =
+        lastConfiguredWidth !== null &&
+        (lastConfiguredWidth !== cfg.width || lastConfiguredHeight !== cfg.height);
+      if (nextEpoch !== null) {
+        currentVideoEpoch = nextEpoch;
+      }
       $("st-codec").textContent = cfg.codec;
       lastResolution = `${cfg.width}x${cfg.height}`;
+      lastConfiguredWidth = cfg.width;
+      lastConfiguredHeight = cfg.height;
       lastConfiguredFps = cfg.fps;
       renderResolutionHud();
+      if (epochChanged || dimsChanged) {
+        closePendingFrame();
+        awaitingKeyframe = true;
+        requestKeyframe();
+      }
       return;
     }
 
     const myGen = ++videoConfigGen;
+    currentVideoEpoch = nextEpoch;
     if (videoRetryTimer !== null) {
       clearTimeout(videoRetryTimer);
       videoRetryTimer = null;
@@ -617,6 +728,8 @@
       clearDecoderError();
       $("st-codec").textContent = cfg.codec;
       lastResolution = `${cfg.width}x${cfg.height}`;
+      lastConfiguredWidth = cfg.width;
+      lastConfiguredHeight = cfg.height;
       lastConfiguredFps = cfg.fps;
       renderResolutionHud();
       requestKeyframe();
@@ -695,6 +808,10 @@
     if (!el) return;
     if (!audioConfig || !audioConfig.enabled) {
       el.textContent = "Off";
+      return;
+    }
+    if (hostAudioMuted) {
+      el.textContent = "Muted by host";
       return;
     }
     if (audioErrorText || audioState === "failed") {
@@ -835,10 +952,19 @@
         needsAudioContextReset(requestedAudioSampleRate, targetSampleRate)
       ) {
         const oldCtx = audioCtx;
+        const oldNode = audioNode;
         audioCtx = null;
         requestedAudioSampleRate = null;
         audioNode = null;
         gainNode = null;
+        if (oldNode) {
+          if (oldNode.port) oldNode.port.onmessage = null;
+          if (typeof oldNode.disconnect === "function") {
+            try {
+              oldNode.disconnect();
+            } catch (_) {}
+          }
+        }
         try {
           await oldCtx.close();
         } catch (_) {}
@@ -1001,14 +1127,16 @@
 
   function handleMediaBinary(buf) {
     const view = new DataView(buf);
-    if (buf.byteLength <= 10) return;
+    if (buf.byteLength <= 12) return;
     const kind = view.getUint8(0);
     const flags = view.getUint8(1);
-    const ptsUs = Number(view.getBigUint64(2));
-    const payload = new Uint8Array(buf, 10);
+    const configEpoch = view.getUint16(2);
+    const ptsUs = Number(view.getBigUint64(4));
+    const payload = new Uint8Array(buf, 12);
 
     if (kind === 1) {
       if (!videoDecoder || videoDecoder.state !== "configured") return;
+      if (currentVideoEpoch !== null && configEpoch !== currentVideoEpoch) return;
       const isKey = (flags & 1) !== 0;
       if (awaitingKeyframe && !isKey) return;
       if (isKey) awaitingKeyframe = false;
@@ -1065,13 +1193,23 @@
     ws.binaryType = "arraybuffer";
 
     ws.onopen = () => {
-      const ticket = parseTicketFromHash(location.hash);
-      if (ticket) {
-        ticketInput.value = ticket;
-        try {
-          history.replaceState(null, "", location.pathname + location.search);
-        } catch (_) {}
-        startSession();
+      const res = parseTicketStateFromHash(location.hash);
+      switch (res.state) {
+        case "valid":
+          ticketInput.value = res.value;
+          try {
+            history.replaceState(null, "", location.pathname + location.search);
+          } catch (_) {}
+          startSession();
+          break;
+        case "invalid":
+          try {
+            history.replaceState(null, "", location.pathname + location.search);
+          } catch (_) {}
+          setStatus("error", "Invalid session ticket in URL fragment");
+          break;
+        case "absent":
+          break;
       }
     };
 
@@ -1093,10 +1231,22 @@
         case "status":
           setStatus(msg.state, msg.message);
           if (msg.state === "disconnected") {
-            teardownMedia();
-            syncAudioUnlockBanner();
-            emptyState.classList.remove("hidden");
+            resetToOverlayView("Ready to watch");
+          } else if (msg.state === "standby") {
+            enterStandbyView();
           }
+          break;
+        case "stream_standby":
+          setStatus("standby", "Connected · Standby");
+          enterStandbyView();
+          break;
+        case "audio_mute":
+          hostAudioMuted = Boolean(msg.muted);
+          audioWorkletStats = null;
+          if (hostAudioMuted && audioNode) {
+            audioNode.port.postMessage({ type: "reset" });
+          }
+          renderAudioHud();
           break;
         case "video_config":
           configureVideoDecoder(msg);
@@ -1128,12 +1278,13 @@
           renderResolutionHud();
           $("st-fps").textContent = `${lastFps}`;
           $("st-rtt").textContent = msg.rtt_ms == null ? "—" : `${msg.rtt_ms} ms`;
-          $("st-loss").textContent = `${msg.loss_pct.toFixed(1)}%`;
-          $("st-jitter").textContent = `${msg.jitter_ms} ms`;
           $("st-recv").textContent = `${(msg.recv_kbps / 1000).toFixed(2)} Mbps`;
           $("st-host-br").textContent = `${(msg.host_bitrate_kbps / 1000).toFixed(2)} Mbps`;
           $("st-viewers").textContent = `${msg.viewer_count}`;
           $("st-dropped").textContent = `${msg.dropped_frames}`;
+          if (typeof msg.audio_muted === "boolean") {
+            hostAudioMuted = msg.audio_muted;
+          }
           const pathEl = $("st-path");
           if (pathEl) {
             pathEl.textContent = msg.path_label || "—";
@@ -1157,10 +1308,8 @@
     };
 
     ws.onclose = () => {
-      teardownMedia();
-      syncAudioUnlockBanner();
+      resetToOverlayView("Ready to watch");
       setStatus("disconnected", "Local UI disconnected");
-      emptyState.classList.remove("hidden");
     };
   }
 
@@ -1171,6 +1320,7 @@
       return;
     }
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    lastErrorText = null;
     teardownMedia();
     syncAudioUnlockBanner();
     tryResumeAudio();
@@ -1189,10 +1339,8 @@
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "disconnect" }));
     }
-    teardownMedia();
-    syncAudioUnlockBanner();
+    resetToOverlayView("Ready to watch");
     setStatus("disconnected", "Disconnected");
-    emptyState.classList.remove("hidden");
   }
 
   connectBtn.addEventListener("click", () => {
@@ -1218,7 +1366,7 @@
   window.addEventListener("touchend", tryResumeAudio, { passive: true });
   window.addEventListener("keydown", (e) => {
     tryResumeAudio();
-    if (e.target.tagName === "INPUT") return;
+    if (!shouldHandleShortcut(e)) return;
     if (e.key === "h" || e.key === "H") statsHud.classList.toggle("hidden");
     if (e.key === "f" || e.key === "F") toggleFullscreen();
   });

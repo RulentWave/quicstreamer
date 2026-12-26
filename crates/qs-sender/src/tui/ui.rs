@@ -1,4 +1,4 @@
-use qs_proto::{BitrateMode, CodecAvailability, VideoCodec};
+use qs_proto::VideoCodec;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -18,7 +18,6 @@ const OK_COLOR: Color = Color::Green;
 const WARN_COLOR: Color = Color::Yellow;
 const ERR_COLOR: Color = Color::Red;
 
-/// Safe centered rectangle that never panics on tiny or zero-sized terminals.
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     let max_h = area.height.saturating_sub(2);
     let clamped_h = height.min(max_h);
@@ -31,24 +30,25 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
         ])
         .split(area);
     let px = percent_x.min(96);
-    Layout::default()
+    let row = vert.get(1).copied().unwrap_or(area);
+    let horiz = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage((100u16.saturating_sub(px)) / 2),
+            Constraint::Percentage(100u16.saturating_sub(px) / 2),
             Constraint::Percentage(px),
-            Constraint::Percentage((100u16.saturating_sub(px)) / 2),
+            Constraint::Percentage(100u16.saturating_sub(px) / 2),
         ])
-        .split(vert[1])[1]
+        .split(row);
+    horiz.get(1).copied().unwrap_or(row)
 }
 
-/// Char-safe middle truncation that never slices inside a multi-byte UTF-8 character.
 fn truncate_middle(s: &str, head: usize, tail: usize) -> String {
     let count = s.chars().count();
     if count <= head.saturating_add(tail).saturating_add(1) {
         return s.to_string();
     }
     let prefix: String = s.chars().take(head).collect();
-    let suffix: String = s.chars().skip(count - tail).collect();
+    let suffix: String = s.chars().skip(count.saturating_sub(tail)).collect();
     format!("{prefix}…{suffix}")
 }
 
@@ -60,12 +60,8 @@ fn format_kbps(kbps: u32) -> String {
     }
 }
 
-fn format_mbps_compact(kbps: u32) -> String {
-    if kbps.is_multiple_of(1_000) {
-        format!("{}", kbps / 1_000)
-    } else {
-        format!("{:.1}", f64::from(kbps) / 1_000.0)
-    }
+fn len_u16(s: &str) -> u16 {
+    u16::try_from(s.chars().count()).unwrap_or(u16::MAX)
 }
 
 fn format_audio_node_line(node: &AudioTargetNode) -> String {
@@ -93,46 +89,6 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, logs: &[LogEntry]) {
         return;
     }
 
-    match app.phase {
-        AppPhase::StartupAudioPicker => {
-            render_startup_backdrop(frame, area, "Select audio source to begin streaming");
-            render_modal(frame, app, area);
-        }
-        AppPhase::StartupPortalWait => {
-            render_startup_backdrop(
-                frame,
-                area,
-                "Waiting for xdg-desktop-portal ScreenCast selection... (Esc/q to cancel)",
-            );
-            render_portal_modal(
-                frame,
-                area,
-                "Choose a monitor or window in the system dialog",
-            );
-        }
-        AppPhase::Dashboard => {
-            render_dashboard(frame, app, logs, area);
-            if !matches!(app.modal, Modal::None) {
-                render_modal(frame, app, area);
-            }
-        }
-    }
-}
-
-fn render_startup_backdrop(frame: &mut Frame<'_>, area: Rect, subtitle: &str) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
-        .title(" QuicStreamer Host ");
-    let text = vec![
-        Line::from(""),
-        Line::from(Span::styled(subtitle, Style::default().fg(Color::Gray))),
-    ];
-    let p = Paragraph::new(text).block(block).wrap(Wrap { trim: true });
-    frame.render_widget(p, area);
-}
-
-fn render_dashboard(frame: &mut Frame<'_>, app: &mut TuiApp, logs: &[LogEntry], area: Rect) {
     let logs_height = if app.logs_collapsed {
         3
     } else if area.height < 28 {
@@ -144,35 +100,53 @@ fn render_dashboard(frame: &mut Frame<'_>, app: &mut TuiApp, logs: &[LogEntry], 
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),           // Top session/ticket bar
-            Constraint::Min(10),             // Main split
-            Constraint::Length(logs_height), // Collapsible logs
-            Constraint::Length(1),           // Footer keybindings
+            Constraint::Length(3),
+            Constraint::Min(10),
+            Constraint::Length(logs_height),
+            Constraint::Length(1),
         ])
         .split(area);
+    let (Some(&top_area), Some(&mid_area), Some(&logs_area), Some(&footer_area)) =
+        (root.first(), root.get(1), root.get(2), root.get(3))
+    else {
+        return;
+    };
 
-    render_top_bar(frame, app, root[0]);
+    render_top_bar(frame, app, top_area);
 
     let main_cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
-        .split(root[1]);
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .split(mid_area);
+    let (Some(&left_area), Some(&right_area)) = (main_cols.first(), main_cols.get(1)) else {
+        return;
+    };
 
-    app.hitboxes.controls_pane = main_cols[0];
-    render_controls_pane(frame, app, main_cols[0]);
+    app.hitboxes.controls_pane = left_area;
+    match app.phase {
+        AppPhase::Setup => render_setup_controls(frame, app, left_area),
+        AppPhase::Starting => render_starting_pane(frame, left_area),
+        AppPhase::Live => render_frozen_spec(frame, app, left_area),
+    }
 
     let right_rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(9), Constraint::Min(5)])
-        .split(main_cols[1]);
+        .split(right_area);
+    let (Some(&tele_area), Some(&viewers_area)) = (right_rows.first(), right_rows.get(1)) else {
+        return;
+    };
+    render_telemetry_pane(frame, app, tele_area);
+    app.hitboxes.viewers_pane = viewers_area;
+    render_viewers_pane(frame, app, viewers_area);
 
-    render_telemetry_pane(frame, app, right_rows[0]);
-    app.hitboxes.viewers_pane = right_rows[1];
-    render_viewers_pane(frame, app, right_rows[1]);
+    app.hitboxes.logs_pane = logs_area;
+    render_logs_pane(frame, app, logs, logs_area);
+    render_footer(frame, app, footer_area);
 
-    app.hitboxes.logs_pane = root[2];
-    render_logs_pane(frame, app, logs, root[2]);
-    render_footer(frame, app, root[3]);
+    if !matches!(app.modal, Modal::None) {
+        render_modal(frame, app, area);
+    }
 }
 
 fn render_top_bar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
@@ -187,62 +161,59 @@ fn render_top_bar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     }
 
     let copy_label = " [c] Copy ";
-    let copy_width = copy_label.len() as u16;
-    let show_copy = inner.width > copy_width + 4;
-
-    let info_rect = if show_copy {
+    let copy_width = len_u16(copy_label);
+    let info_rect = if inner.width > copy_width.saturating_add(4) {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Fill(1), Constraint::Length(copy_width)])
             .split(inner);
-        app.hitboxes.copy_ticket_rect = cols[1];
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                copy_label,
-                Style::default().fg(Color::Black).bg(ACCENT),
-            )),
-            cols[1],
-        );
-        cols[0]
+        if let Some(&copy_col) = cols.get(1) {
+            app.hitboxes.copy_ticket_rect = copy_col;
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    copy_label,
+                    Style::default().fg(Color::Black).bg(ACCENT),
+                )),
+                copy_col,
+            );
+        }
+        cols.first().copied().unwrap_or(inner)
     } else {
         inner
     };
 
-    let status_span = if app.telemetry.rebuilding {
-        Span::styled(
-            " ◌ REBUILDING ",
+    let status_span = match app.phase {
+        AppPhase::Setup => Span::styled(
+            " ⏸ STANDBY ",
             Style::default()
                 .fg(Color::Black)
                 .bg(WARN_COLOR)
                 .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(
+        ),
+        AppPhase::Starting => Span::styled(
+            " ◌ STARTING ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        AppPhase::Live => Span::styled(
             " ● LIVE ",
             Style::default()
                 .fg(Color::Black)
                 .bg(OK_COLOR)
                 .add_modifier(Modifier::BOLD),
-        )
-    };
-    let res_str = match (app.telemetry.output_width, app.telemetry.output_height) {
-        (Some(w), Some(h)) => format!("{w}x{h} @ {}fps", app.telemetry.encoded_fps),
-        _ => format!("cap {}x{} @ {}fps", app.max_width, app.max_height, app.fps),
+        ),
     };
     let enc_str = app
         .active_encoder_info()
-        .map(|e| e.factory_name.clone())
-        .unwrap_or_else(|| "none".into());
+        .map_or("none", |e| e.factory_name.as_str());
     let ticket_preview = truncate_middle(&sanitize_terminal_text(&app.ticket), 16, 6);
-
     let line = Line::from(vec![
         status_span,
-        Span::raw(format!(
-            "  Up {}  │  {res_str}  │  ",
-            app.telemetry.uptime_str()
-        )),
+        Span::raw("  "),
         Span::styled(
-            format!("{} ({enc_str})", app.active_codec.display_name()),
+            format!("{} ({enc_str})", app.codec.display_name()),
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::raw("  │  Ticket: "),
@@ -251,71 +222,33 @@ fn render_top_bar(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     frame.render_widget(Paragraph::new(line), info_rect);
 }
 
-fn render_controls_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
+fn render_setup_controls(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let focused = app.focus == FocusPane::Controls;
-    let border_color = if focused { ACCENT } else { DIM };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_color))
-        .title(" Stream & Encoder Controls ");
+        .border_style(Style::default().fg(if focused { ACCENT } else { DIM }))
+        .title(" Stream Setup (Standby) ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
 
-    let rows = app.visible_rows();
-    if rows.is_empty() {
-        return;
-    }
-    let selected = app.selected_row.min(rows.len() - 1);
+    let rows = app.setup_rows();
+    let selected = app.selected_row.min(rows.len().saturating_sub(1));
     app.selected_row = selected;
-
-    // Determine optional codec subtitle (auto-downgrade or grayed-out explanation).
-    let mut codec_reasons: Vec<String> = VideoCodec::ALL
-        .into_iter()
-        .filter_map(|c| app.unavailable_codec_reason(c))
-        .collect();
-    if let Some(forced) = app.force_codec {
-        codec_reasons.insert(0, format!("forced to {}", forced.display_name()));
-    } else if app.active_codec != app.preferred_codec {
-        codec_reasons.insert(
-            0,
-            format!(
-                "auto-downgraded from {}",
-                app.preferred_codec.display_name()
-            ),
-        );
-    }
-    let has_codec_sub = !codec_reasons.is_empty();
-
-    // Keep selected row inside visible viewport on compact terminals.
-    let row_height = |r: ControlRow| -> usize {
-        if r == ControlRow::Codec && has_codec_sub {
-            2
-        } else {
-            1
-        }
-    };
     if selected < app.controls_scroll {
         app.controls_scroll = selected;
     }
-    loop {
-        let used: usize = rows[app.controls_scroll..=selected]
-            .iter()
-            .map(|&r| row_height(r))
-            .sum();
-        if used <= inner.height as usize || app.controls_scroll >= selected {
-            break;
-        }
-        app.controls_scroll += 1;
+    let visible_h = usize::from(inner.height);
+    if selected.saturating_sub(app.controls_scroll) >= visible_h {
+        app.controls_scroll = selected.saturating_add(1).saturating_sub(visible_h);
     }
 
-    let label_w = 13u16;
+    let label_w: u16 = 13;
     let mut y = inner.y;
-
-    for (idx, row_kind) in rows.into_iter().enumerate().skip(app.controls_scroll) {
-        if y >= inner.y + inner.height {
+    for (idx, &row_kind) in rows.iter().enumerate().skip(app.controls_scroll) {
+        if y >= inner.y.saturating_add(inner.height) {
             break;
         }
         let is_sel = focused && idx == selected;
@@ -340,11 +273,7 @@ fn render_controls_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         };
 
         let mut spans = vec![Span::styled(
-            format!(
-                "{marker}{:<width$}",
-                row_label(row_kind),
-                width = label_w as usize - 2
-            ),
+            format!("{marker}{:<11}", row_label(row_kind)),
             label_style,
         )];
 
@@ -353,21 +282,15 @@ fn render_controls_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                 let mut cur_x = inner.x.saturating_add(label_w);
                 for codec in VideoCodec::ALL {
                     let text = format!(" {} ", codec.display_name());
-                    let pill_w = text.len() as u16;
-                    let avail = app.codec_availability(codec);
-                    let style = if codec == app.active_codec {
+                    let pill_w = len_u16(&text);
+                    let has_enc = app.registry.has_codec(codec);
+                    let style = if codec == app.codec {
                         Style::default()
                             .fg(Color::Black)
                             .bg(ACCENT)
                             .add_modifier(Modifier::BOLD)
-                    } else if avail == CodecAvailability::Available {
-                        if codec == app.preferred_codec {
-                            Style::default()
-                                .fg(Color::White)
-                                .add_modifier(Modifier::UNDERLINED)
-                        } else {
-                            Style::default().fg(Color::White)
-                        }
+                    } else if has_enc {
+                        Style::default().fg(Color::White)
                     } else {
                         Style::default().fg(DIM)
                     };
@@ -383,43 +306,13 @@ fn render_controls_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                     }
                     spans.push(Span::styled(text, style));
                     spans.push(Span::raw(" "));
-                    cur_x = cur_x.saturating_add(pill_w + 1);
+                    cur_x = cur_x.saturating_add(pill_w.saturating_add(1));
                 }
-                let line = Line::from(spans).patch_style(row_bg);
-                frame.render_widget(Paragraph::new(line), row_rect);
-                y += 1;
-
-                if has_codec_sub && y < inner.y + inner.height {
-                    let sub_rect = Rect {
-                        x: inner.x,
-                        y,
-                        width: inner.width,
-                        height: 1,
-                    };
-                    let sub = Line::from(Span::styled(
-                        format!(
-                            "{}{}",
-                            " ".repeat(label_w as usize),
-                            codec_reasons.join(" · ")
-                        ),
-                        Style::default().fg(DIM),
-                    ));
-                    frame.render_widget(Paragraph::new(sub), sub_rect);
-                    y += 1;
-                }
-                continue;
             }
             ControlRow::Encoder => {
-                let over = app
-                    .encoder_overrides
-                    .get(app.active_codec.config_key())
-                    .map(String::as_str);
-                let text = match (over, app.active_encoder_info()) {
-                    (None, Some(e)) => format!("Auto → {}", e.short_label()),
-                    (Some(_), Some(e)) => format!("{} (pinned)", e.short_label()),
-                    (None, None) => "Auto (none)".into(),
-                    (Some(f), None) => format!("{f} (missing)"),
-                };
+                let text = app
+                    .active_encoder_info()
+                    .map_or_else(|| "None".to_string(), DiscoveredEncoderLabel::label);
                 spans.push(Span::styled(text, Style::default().fg(Color::White)));
             }
             ControlRow::RateControl => {
@@ -430,7 +323,7 @@ fn render_controls_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                         .active_encoder_info()
                         .is_some_and(|e| e.supports_rate_control(rc));
                     let text = format!(" {} ", rc.display_name());
-                    let pill_w = text.len() as u16;
+                    let pill_w = len_u16(&text);
                     let style = if rc == active_rc {
                         Style::default()
                             .fg(Color::Black)
@@ -453,7 +346,7 @@ fn render_controls_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                     }
                     spans.push(Span::styled(text, style));
                     spans.push(Span::raw(" "));
-                    cur_x = cur_x.saturating_add(pill_w + 1);
+                    cur_x = cur_x.saturating_add(pill_w.saturating_add(1));
                 }
             }
             ControlRow::SpeedPreset => {
@@ -462,167 +355,203 @@ fn render_controls_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                     .and_then(|e| e.speed_spec.as_ref())
                 {
                     let val = app.speed_preset.unwrap_or(spec.default_value);
-                    let hint = if spec.lower_is_better_quality {
-                        if val <= spec.min + 1 {
-                            "Quality"
-                        } else if val >= spec.max.saturating_sub(1) {
-                            "Fast"
-                        } else {
-                            "Balanced"
-                        }
-                    } else {
-                        "Preset"
-                    };
                     spans.push(Span::styled(
-                        format!("{val}/{} ({hint})  [{}]", spec.max, spec.property),
+                        format!("{val}/{} [{}]", spec.max, spec.property),
                         Style::default().fg(Color::White),
                     ));
                 } else {
-                    spans.push(Span::styled(
-                        "N/A (not exposed by encoder)",
-                        Style::default().fg(DIM),
-                    ));
+                    spans.push(Span::styled("N/A", Style::default().fg(DIM)));
                 }
             }
             ControlRow::Qp => {
                 let rc = app.effective_rate_control();
                 if let Some(spec) = app.active_encoder_info().and_then(|e| e.qp_spec.as_ref()) {
                     let val = app.qp.unwrap_or(spec.default_value);
-                    if rc.uses_qp() {
-                        spans.push(Span::styled(
-                            format!("{val} ({}..={}) [Enter to type]", spec.min, spec.max),
-                            Style::default().fg(Color::White),
-                        ));
+                    let style = if rc.uses_qp() {
+                        Style::default().fg(Color::White)
                     } else {
-                        spans.push(Span::styled(
-                            format!("{val} (inactive in {})", rc.display_name()),
-                            Style::default().fg(DIM),
-                        ));
-                    }
+                        Style::default().fg(DIM)
+                    };
+                    spans.push(Span::styled(
+                        format!("{val} ({}..={})", spec.min, spec.max),
+                        style,
+                    ));
                 } else {
                     spans.push(Span::styled("N/A", Style::default().fg(DIM)));
                 }
             }
-            ControlRow::BitrateMode => {
-                let mode_str = app.bitrate_mode.display_name();
-                let rc = app.effective_rate_control();
-                let note = if !rc.uses_bitrate() {
-                    " (ignored in CQP)"
+            ControlRow::Bitrate => {
+                let style = if app.effective_rate_control().uses_bitrate() {
+                    Style::default().fg(Color::White)
                 } else {
-                    ""
-                };
-                let color = if !rc.uses_bitrate() {
-                    DIM
-                } else {
-                    Color::White
-                };
-                spans.push(Span::styled(
-                    format!("{mode_str}{note}"),
-                    Style::default().fg(color),
-                ));
-            }
-            ControlRow::BitrateTarget => {
-                let color = if app.effective_rate_control().uses_bitrate() {
-                    Color::White
-                } else {
-                    DIM
+                    Style::default().fg(DIM)
                 };
                 spans.push(Span::styled(
                     format!(
-                        "{} ({} kbps) [←/→ · Enter]",
-                        format_kbps(app.fixed_bitrate_kbps),
-                        app.fixed_bitrate_kbps
+                        "{} ({} kbps)",
+                        format_kbps(app.bitrate_kbps),
+                        app.bitrate_kbps
                     ),
-                    Style::default().fg(color),
-                ));
-            }
-            ControlRow::AbrMin => {
-                let color = if app.effective_rate_control().uses_bitrate() {
-                    Color::White
-                } else {
-                    DIM
-                };
-                spans.push(Span::styled(
-                    format!(
-                        "{} ({} kbps) [Enter]",
-                        format_kbps(app.abr_min_kbps),
-                        app.abr_min_kbps
-                    ),
-                    Style::default().fg(color),
-                ));
-            }
-            ControlRow::AbrMax => {
-                let color = if app.effective_rate_control().uses_bitrate() {
-                    Color::White
-                } else {
-                    DIM
-                };
-                spans.push(Span::styled(
-                    format!(
-                        "{} ({} kbps) [Enter]",
-                        format_kbps(app.abr_max_kbps),
-                        app.abr_max_kbps
-                    ),
-                    Style::default().fg(color),
+                    style,
                 ));
             }
             ControlRow::Resolution => {
                 spans.push(Span::styled(
-                    format!("{}x{} max [←/→ · Enter]", app.max_width, app.max_height),
+                    format!("{}x{} max", app.max_width, app.max_height),
                     Style::default().fg(Color::White),
                 ));
             }
             ControlRow::Fps => {
                 spans.push(Span::styled(
-                    format!("{} fps [←/→ · Enter]", app.fps),
+                    format!("{} fps", app.fps),
                     Style::default().fg(Color::White),
                 ));
             }
             ControlRow::AudioSource => {
                 let label = sanitize_terminal_text(&app.audio_label);
-                let status = if app.audio_disabled {
-                    Span::styled(label, Style::default().fg(DIM))
-                } else if app.audio_muted {
-                    Span::styled(format!("MUTED · {label}"), Style::default().fg(WARN_COLOR))
+                let style = if app.audio_disabled() {
+                    Style::default().fg(DIM)
                 } else {
-                    Span::styled(label, Style::default().fg(Color::White))
+                    Style::default().fg(Color::White)
                 };
-                spans.push(status);
+                spans.push(Span::styled(label, style));
             }
             ControlRow::AudioBitrate => {
-                let color = if app.audio_disabled {
-                    DIM
+                let style = if app.audio_disabled() {
+                    Style::default().fg(DIM)
                 } else {
-                    Color::White
+                    Style::default().fg(Color::White)
                 };
                 spans.push(Span::styled(
-                    format!("{} kbps Opus [←/→ · Enter]", app.audio_bitrate_bps / 1_000),
-                    Style::default().fg(color),
+                    format!("{} kbps Opus", app.audio_bitrate_bps / 1_000),
+                    style,
                 ));
+            }
+            ControlRow::StartStream => {
+                app.hitboxes.start_button_rect = row_rect;
+                spans = vec![Span::styled(
+                    format!("{marker}[Enter / s] Start Streaming"),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(OK_COLOR)
+                        .add_modifier(Modifier::BOLD),
+                )];
             }
         }
 
-        let line = Line::from(spans).patch_style(row_bg);
-        frame.render_widget(Paragraph::new(line), row_rect);
-        y += 1;
+        frame.render_widget(
+            Paragraph::new(Line::from(spans).patch_style(row_bg)),
+            row_rect,
+        );
+        y = y.saturating_add(1);
     }
 }
 
-fn row_label(row: ControlRow) -> &'static str {
+trait DiscoveredEncoderLabel {
+    fn label(&self) -> String;
+}
+
+impl DiscoveredEncoderLabel for crate::encoder::DiscoveredEncoder {
+    fn label(&self) -> String {
+        self.short_label()
+    }
+}
+
+fn render_starting_pane(frame: &mut Frame<'_>, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(" Starting Stream ");
+    let text = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "Choose a monitor or window in the system ScreenCast dialog…",
+            Style::default().fg(Color::White),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Press [Esc] to cancel and return to Setup.",
+            Style::default().fg(DIM),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(text).block(block).wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn render_frozen_spec(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(OK_COLOR))
+        .title(" Active Stream (Locked — press [x] to stop & edit) ");
+    let enc = app
+        .active_encoder_info()
+        .map_or_else(|| "none".to_string(), |e| e.short_label());
+    let audio_line = if app.audio_disabled() {
+        "Off (video only)".to_string()
+    } else if app.audio_muted {
+        format!("MUTED · {}", sanitize_terminal_text(&app.audio_label))
+    } else {
+        format!(
+            "{} ({} kbps)",
+            sanitize_terminal_text(&app.audio_label),
+            app.audio_bitrate_bps / 1_000
+        )
+    };
+    let lines = vec![
+        Line::from(format!("Codec:      {}", app.codec.display_name())),
+        Line::from(format!("Encoder:    {enc}")),
+        Line::from(format!(
+            "Rate Ctrl:  {}",
+            app.effective_rate_control().display_name()
+        )),
+        Line::from(format!("Bitrate:    {}", format_kbps(app.bitrate_kbps))),
+        Line::from(format!(
+            "Resolution: {}x{} max",
+            app.max_width, app.max_height
+        )),
+        Line::from(format!("FPS Cap:    {} fps", app.fps)),
+        Line::from(vec![
+            Span::raw("Audio:      "),
+            Span::styled(
+                audio_line,
+                Style::default().fg(if app.audio_muted {
+                    WARN_COLOR
+                } else {
+                    Color::White
+                }),
+            ),
+        ]),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+const fn row_label(row: ControlRow) -> &'static str {
     match row {
         ControlRow::Codec => "Codec",
         ControlRow::Encoder => "Encoder",
         ControlRow::RateControl => "Rate Ctrl",
         ControlRow::SpeedPreset => "Speed",
         ControlRow::Qp => "QP/Qual",
-        ControlRow::BitrateMode => "BR Mode",
-        ControlRow::BitrateTarget => "Target BR",
-        ControlRow::AbrMin => "ABR Min",
-        ControlRow::AbrMax => "ABR Max",
+        ControlRow::Bitrate => "Bitrate",
         ControlRow::Resolution => "Res Cap",
         ControlRow::Fps => "FPS Cap",
         ControlRow::AudioSource => "Audio",
         ControlRow::AudioBitrate => "Audio BR",
+        ControlRow::StartStream => "Action",
+    }
+}
+
+pub(super) fn viewer_path_badge(path: &qs_proto::ConnectionPath) -> (&'static str, Style) {
+    match path {
+        qs_proto::ConnectionPath::Direct(_) => ("Direct", Style::default().fg(OK_COLOR)),
+        qs_proto::ConnectionPath::Relay(_) => ("Relay", Style::default().fg(WARN_COLOR)),
+        qs_proto::ConnectionPath::Custom(_) => ("Custom", Style::default().fg(ACCENT)),
+        qs_proto::ConnectionPath::Unknown => ("?", Style::default().fg(DIM)),
     }
 }
 
@@ -641,15 +570,10 @@ fn render_telemetry_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(2), Constraint::Min(1)])
         .split(inner);
-
-    let mode_tag = match app.bitrate_mode {
-        BitrateMode::Abr => format!(
-            "ABR {}-{}M",
-            format_mbps_compact(app.abr_min_kbps),
-            format_mbps_compact(app.abr_max_kbps)
-        ),
-        BitrateMode::Fixed => "Fixed".into(),
+    let (Some(&stats_area), Some(&spark_area)) = (rows.first(), rows.get(1)) else {
+        return;
     };
+
     let stats_line = Line::from(vec![
         Span::styled("Actual: ", Style::default().fg(Color::Gray)),
         Span::styled(
@@ -657,20 +581,30 @@ fn render_telemetry_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             Style::default().fg(OK_COLOR).add_modifier(Modifier::BOLD),
         ),
         Span::styled("  │  Target: ", Style::default().fg(Color::Gray)),
-        Span::styled(
-            format!("{} ({mode_tag})", format_kbps(app.current_target_kbps)),
-            Style::default().fg(ACCENT),
-        ),
+        Span::styled(format_kbps(app.bitrate_kbps), Style::default().fg(ACCENT)),
+        if app.audio_muted {
+            Span::styled(
+                "  │  MUTED",
+                Style::default().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw("")
+        },
     ]);
-    let stats_line2 = Line::from(vec![
+    let mut line2_spans = vec![
         Span::styled("FPS: ", Style::default().fg(Color::Gray)),
         Span::raw(format!("{}", app.telemetry.encoded_fps)),
-        Span::styled("  │  Audio: ", Style::default().fg(Color::Gray)),
-        Span::raw(format!("{} kbps", app.telemetry.actual_audio_kbps)),
-        Span::styled("  │  Keyframes: ", Style::default().fg(Color::Gray)),
+        Span::styled(" │ Aud: ", Style::default().fg(Color::Gray)),
+        Span::raw(format!("{}k", app.telemetry.actual_audio_kbps)),
+        Span::styled(" │ KF: ", Style::default().fg(Color::Gray)),
         Span::raw(format!("{}", app.telemetry.keyframes)),
-    ]);
-    frame.render_widget(Paragraph::new(vec![stats_line, stats_line2]), rows[0]);
+    ];
+    if let (Some(w), Some(h)) = (app.telemetry.output_width, app.telemetry.output_height) {
+        line2_spans.push(Span::styled(" │ Out: ", Style::default().fg(Color::Gray)));
+        line2_spans.push(Span::raw(format!("{w}x{h}")));
+    }
+    let stats_line2 = Line::from(line2_spans);
+    frame.render_widget(Paragraph::new(vec![stats_line, stats_line2]), stats_area);
 
     let data: Vec<u64> = app.telemetry.video_kbps_history.iter().copied().collect();
     let max_val = data
@@ -678,22 +612,21 @@ fn render_telemetry_pane(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
         .copied()
         .max()
         .unwrap_or(0)
-        .max(u64::from(app.current_target_kbps))
+        .max(u64::from(app.bitrate_kbps))
         .max(1_000);
     let spark = Sparkline::default()
         .data(&data)
         .max(max_val)
         .style(Style::default().fg(ACCENT));
-    frame.render_widget(spark, rows[1]);
+    frame.render_widget(spark, spark_area);
 }
 
 fn render_viewers_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     let focused = app.focus == FocusPane::Viewers;
-    let border_color = if focused { ACCENT } else { DIM };
     let title = format!(" Viewers ({}) ", app.viewers.len());
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_color))
+        .border_style(Style::default().fg(if focused { ACCENT } else { DIM }))
         .title(title);
 
     if app.viewers.is_empty() {
@@ -711,8 +644,7 @@ fn render_viewers_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
     if app.viewers_scroll > max_scroll {
         app.viewers_scroll = max_scroll;
     }
-
-    let header = Row::new(["#", "Name", "Path", "RTT", "Loss", "FPS", "Recv", "Codecs"])
+    let header = Row::new(["#", "Name", "Path", "RTT", "FPS", "Recv", "Codecs"])
         .style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
 
     let rows: Vec<Row<'_>> = app
@@ -721,24 +653,10 @@ fn render_viewers_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         .skip(app.viewers_scroll)
         .map(|v| {
             let name = sanitize_terminal_text(v.name.as_deref().unwrap_or("anon"));
-            let path_style = if v.path.is_direct() {
-                Style::default().fg(OK_COLOR)
-            } else {
-                Style::default().fg(WARN_COLOR)
-            };
-            let path_short = if v.path.is_direct() {
-                "Direct"
-            } else if v.path.is_relay() {
-                "Relay"
-            } else {
-                "?"
-            };
+            let (path_short, path_style) = viewer_path_badge(&v.path);
             let rtt = v
                 .rtt_ms
-                .map(|r| format!("{r}ms"))
-                .unwrap_or_else(|| "—".into());
-            let loss = format!("{:.1}%", f64::from(v.loss_permille) / 10.0);
-            let recv = format_kbps(v.recv_kbps);
+                .map_or_else(|| "—".to_string(), |r| format!("{r}ms"));
             let codecs = v
                 .supported_video
                 .iter()
@@ -750,9 +668,8 @@ fn render_viewers_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
                 Cell::from(name),
                 Cell::from(Span::styled(path_short, path_style)),
                 Cell::from(rtt),
-                Cell::from(loss),
                 Cell::from(format!("{}", v.decoded_fps)),
-                Cell::from(recv),
+                Cell::from(format_kbps(v.recv_kbps)),
                 Cell::from(codecs),
             ])
         })
@@ -763,21 +680,18 @@ fn render_viewers_pane(frame: &mut Frame<'_>, app: &mut TuiApp, area: Rect) {
         Constraint::Min(8),
         Constraint::Length(7),
         Constraint::Length(6),
-        Constraint::Length(6),
         Constraint::Length(4),
         Constraint::Length(10),
         Constraint::Min(10),
     ];
-    let table = Table::new(rows, widths).header(header).block(block);
-    frame.render_widget(table, area);
+    frame.render_widget(Table::new(rows, widths).header(header).block(block), area);
 }
 
 fn render_logs_pane(frame: &mut Frame<'_>, app: &mut TuiApp, logs: &[LogEntry], area: Rect) {
     let focused = app.focus == FocusPane::Logs;
-    let border_color = if focused { ACCENT } else { DIM };
-    let inner_h = area.height.saturating_sub(2) as usize;
+    let inner_h = usize::from(area.height.saturating_sub(2)).max(1);
     let total = logs.len();
-    let max_scroll = total.saturating_sub(inner_h.max(1));
+    let max_scroll = total.saturating_sub(inner_h);
     app.last_max_logs_scroll = max_scroll;
     if app.logs_scroll_from_bottom > max_scroll {
         app.logs_scroll_from_bottom = max_scroll;
@@ -795,33 +709,41 @@ fn render_logs_pane(frame: &mut Frame<'_>, app: &mut TuiApp, logs: &[LogEntry], 
     };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_color))
+        .border_style(Style::default().fg(if focused { ACCENT } else { DIM }))
         .title(title);
 
-    let end = total.saturating_sub(app.logs_scroll_from_bottom);
-    let start = end.saturating_sub(inner_h.max(1));
+    if app.logs_collapsed {
+        frame.render_widget(block, area);
+        return;
+    }
 
-    let lines: Vec<Line<'_>> = logs[start..end]
+    let end = total.saturating_sub(app.logs_scroll_from_bottom);
+    let start = end.saturating_sub(inner_h);
+    let lines: Vec<Line<'_>> = logs
+        .get(start..end)
+        .unwrap_or(&[])
         .iter()
         .map(|entry| {
-            let lvl_style = match entry.level {
-                Level::ERROR => Style::default().fg(ERR_COLOR).add_modifier(Modifier::BOLD),
-                Level::WARN => Style::default().fg(WARN_COLOR),
-                Level::INFO => Style::default().fg(OK_COLOR),
-                Level::DEBUG | Level::TRACE => Style::default().fg(DIM),
+            let lvl_color = match entry.level {
+                Level::ERROR => ERR_COLOR,
+                Level::WARN => WARN_COLOR,
+                Level::INFO => OK_COLOR,
+                Level::DEBUG | Level::TRACE => DIM,
             };
             Line::from(vec![
                 Span::styled(format!("{} ", entry.timestamp), Style::default().fg(DIM)),
-                Span::styled(format!("{:<5} ", entry.level), lvl_style),
+                Span::styled(
+                    format!("{:<5} ", entry.level),
+                    Style::default().fg(lvl_color),
+                ),
                 Span::styled(
                     format!("{}: ", sanitize_terminal_text(&entry.target)),
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(ACCENT),
                 ),
                 Span::raw(sanitize_terminal_text(&entry.message)),
             ])
         })
         .collect();
-
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -832,232 +754,176 @@ fn render_footer(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
             ToastKind::Warn => WARN_COLOR,
             ToastKind::Error => ERR_COLOR,
         };
-        let line = Line::from(Span::styled(
-            format!(" {} ", sanitize_terminal_text(&toast.message)),
-            Style::default()
-                .fg(Color::Black)
-                .bg(color)
-                .add_modifier(Modifier::BOLD),
+        let p = Paragraph::new(Span::styled(
+            sanitize_terminal_text(&toast.message),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
-        frame.render_widget(Paragraph::new(line), area);
+        frame.render_widget(p, area);
         return;
     }
-
-    let help = "Tab Pane · ↑↓ Move · ←→/-+ Adjust · Enter Type · [f] Keyframe · [c] Copy · [s] Save · [a] Audio · [m] Mute · [r] Repick · [l] Logs · [?] Help · [q] Quit";
+    let text = match app.phase {
+        AppPhase::Setup => {
+            "↑/↓ Select  ←/→ Adjust  Enter Edit/Start  s Start  c Copy  w Save  l Logs  ? Help  q Quit"
+        }
+        AppPhase::Starting => "Esc Cancel  c Copy  q Quit",
+        AppPhase::Live => {
+            "c Copy  f Keyframe  m Mute  x/Esc Stop  Tab Focus  l Logs  ? Help  q Quit"
+        }
+    };
     frame.render_widget(
-        Paragraph::new(Span::styled(help, Style::default().fg(DIM))),
+        Paragraph::new(Span::styled(text, Style::default().fg(DIM))),
         area,
     );
-}
-
-fn render_portal_modal(frame: &mut Frame<'_>, area: Rect, text: &str) {
-    let rect = centered_rect(60, 7, area);
-    if rect.width == 0 || rect.height == 0 {
-        return;
-    }
-    frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(WARN_COLOR))
-        .title(" ScreenCast Portal ");
-    let p = Paragraph::new(vec![
-        Line::from(""),
-        Line::from(Span::styled(text, Style::default().fg(Color::White))),
-        Line::from(""),
-        Line::from(Span::styled(
-            "Press Esc or q to cancel",
-            Style::default().fg(DIM),
-        )),
-    ])
-    .block(block)
-    .wrap(Wrap { trim: true });
-    frame.render_widget(p, rect);
 }
 
 fn render_modal(frame: &mut Frame<'_>, app: &TuiApp, area: Rect) {
     match &app.modal {
         Modal::None => {}
-        Modal::RepickPortalWait => {
-            render_portal_modal(frame, area, "Waiting for xdg-desktop-portal selection…");
+        Modal::Help => {
+            let popup = centered_rect(64, 14, area);
+            frame.render_widget(Clear, popup);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT))
+                .title(" Keybindings ");
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+            if inner.height == 0 {
+                return;
+            }
+            let body_h = inner.height.saturating_sub(1);
+            let parts = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(body_h), Constraint::Length(1)])
+                .split(inner);
+            let help_lines = vec![
+                Line::from(
+                    "Setup:  ↑/↓ Select row  ←/→ Cycle  Enter Edit or Start  s Start  w Save",
+                ),
+                Line::from(
+                    "Live:   c Copy ticket  f Force keyframe  m Soft mute  x/Esc Stop to Setup",
+                ),
+                Line::from("Global: Tab Next pane  l Toggle logs  ? Help  q Quit"),
+            ];
+            if let Some(&body_area) = parts.first() {
+                frame.render_widget(
+                    Paragraph::new(help_lines).wrap(Wrap { trim: true }),
+                    body_area,
+                );
+            }
+            if let Some(&foot_area) = parts.get(1) {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        "Press Esc, q, or ? to close",
+                        Style::default().fg(ACCENT),
+                    )),
+                    foot_area,
+                );
+            }
         }
         Modal::NumericInput {
             title,
             hint,
             buf,
             error,
-            ..
+            target: _,
         } => {
-            let rect = centered_rect(52, 8, area);
-            if rect.width == 0 || rect.height == 0 {
-                return;
-            }
-            frame.render_widget(Clear, rect);
+            let popup = centered_rect(54, 7, area);
+            frame.render_widget(Clear, popup);
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(ACCENT))
                 .title(format!(" {title} "));
             let mut lines = vec![
-                Line::from(Span::styled(hint.clone(), Style::default().fg(DIM))),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled("> ", Style::default().fg(ACCENT)),
-                    Span::styled(
-                        format!("{buf}█"),
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]),
+                Line::from(Span::styled(hint.as_str(), Style::default().fg(DIM))),
+                Line::from(Span::styled(
+                    format!("> {}_", sanitize_terminal_text(buf)),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )),
             ];
             if let Some(err) = error {
                 lines.push(Line::from(Span::styled(
-                    err.clone(),
+                    sanitize_terminal_text(err),
                     Style::default().fg(ERR_COLOR),
                 )));
-            } else {
-                lines.push(Line::from(Span::styled(
-                    "Enter apply · Esc cancel",
-                    Style::default().fg(DIM),
-                )));
             }
-            frame.render_widget(Paragraph::new(lines).block(block), rect);
+            frame.render_widget(Paragraph::new(lines).block(block), popup);
         }
         Modal::AudioPicker {
             nodes,
             cursor,
             selection,
             loading,
-            startup,
         } => {
-            let total = nodes.len() + 2;
-            let desired_h = (total as u16).saturating_add(5).max(8);
-            let rect = centered_rect(72, desired_h, area);
-            if rect.width == 0 || rect.height == 0 {
-                return;
+            let popup = centered_rect(72, 16, area);
+            frame.render_widget(Clear, popup);
+            let inner_h = usize::from(popup.height.saturating_sub(2)).max(1);
+            let mut items = vec![
+                (
+                    matches!(selection, super::state::AudioPickerSelection::Disabled),
+                    "No audio (video only)".to_string(),
+                ),
+                (
+                    matches!(selection, super::state::AudioPickerSelection::DefaultSink),
+                    "Default system output sink (monitor)".to_string(),
+                ),
+            ];
+            for node in nodes {
+                items.push((
+                    selection.is_node_selected(node),
+                    format_audio_node_line(node),
+                ));
             }
-            frame.render_widget(Clear, rect);
-            let title = if *startup {
-                " Audio Source Selection (Startup) "
+            let total = items.len();
+            let clamped_cursor = (*cursor).min(total.saturating_sub(1));
+            let scroll = if total <= inner_h {
+                0
             } else {
-                " Switch Audio Source "
+                let half = inner_h / 2;
+                clamped_cursor
+                    .saturating_sub(half)
+                    .min(total.saturating_sub(inner_h))
+            };
+            let title = if *loading || total <= inner_h {
+                " Audio Source Picker (Space toggle · Enter apply · r refresh · Esc close) "
+                    .to_string()
+            } else {
+                format!(
+                    " Audio Source Picker ({}/{total} · Space toggle · Enter apply · r refresh · Esc close) ",
+                    clamped_cursor.saturating_add(1)
+                )
             };
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(ACCENT))
                 .title(title);
-
             if *loading {
-                let p = Paragraph::new(vec![
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        "Querying PipeWire audio nodes… (Esc/q to cancel)",
-                        Style::default().fg(DIM),
-                    )),
-                ])
-                .block(block);
-                frame.render_widget(p, rect);
+                frame.render_widget(
+                    Paragraph::new("Scanning PipeWire audio nodes…").block(block),
+                    popup,
+                );
                 return;
             }
-
-            let inner_h = rect.height.saturating_sub(2) as usize;
-            let footer_rows = usize::from(inner_h >= 2).saturating_add(usize::from(inner_h >= 3));
-            let list_cap = inner_h.saturating_sub(footer_rows).max(1);
-            let cur = (*cursor).min(total.saturating_sub(1));
-            let scroll_start = if cur >= list_cap {
-                (cur + 1).saturating_sub(list_cap)
-            } else {
-                0
-            };
-            let scroll_end = (scroll_start + list_cap).min(total);
-
-            let mut lines = Vec::with_capacity(list_cap + footer_rows);
-            for i in scroll_start..scroll_end {
-                let arrow = if i == cur { "▸" } else { " " };
-                let is_on = match i {
-                    0 => matches!(selection, super::state::AudioPickerSelection::Disabled),
-                    1 => matches!(selection, super::state::AudioPickerSelection::DefaultSink),
-                    n => selection.is_node_selected(&nodes[n - 2]),
-                };
-                let mark = if is_on { "x" } else { " " };
-                let label = match i {
-                    0 => "No audio (video only)".to_string(),
-                    1 => "Default system output sink (monitor)".to_string(),
-                    n => format_audio_node_line(&nodes[n - 2]),
-                };
-                let style = if i == cur {
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::White)
-                };
-                lines.push(Line::from(Span::styled(
-                    format!("{arrow} [{mark}] {label}"),
-                    style,
-                )));
-            }
-            if inner_h >= 3 {
-                lines.push(Line::from(""));
-            }
-            if inner_h >= 2 {
-                let cancel_hint = if *startup { "q Quit" } else { "Esc Cancel" };
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "↑/↓ Move · Space Toggle · a All · r Refresh · Enter Confirm · {cancel_hint}"
-                    ),
-                    Style::default().fg(DIM),
-                )));
-            }
-            frame.render_widget(Paragraph::new(lines).block(block), rect);
-        }
-        Modal::Help => {
-            let rect = centered_rect(68, 16, area);
-            if rect.width == 0 || rect.height == 0 {
-                return;
-            }
-            frame.render_widget(Clear, rect);
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(ACCENT))
-                .title(" Keyboard & Mouse Help ");
-            let inner = block.inner(rect);
-            frame.render_widget(block, rect);
-            let body = vec![
-                Line::from(
-                    "Navigation:  Tab switches pane · ↑/↓ or j/k moves · Mouse click/scroll",
-                ),
-                Line::from("Adjust:      ←/→ or -/+ (or [/]) changes value (Shift = coarse step)"),
-                Line::from("Exact input: Enter on bitrate, Audio BR, QP, res, or FPS to type"),
-                Line::from("Logs:        l collapse/expand · PgUp/PgDn scroll · End/G live tail"),
-                Line::from("Codecs:      Grayed-out codecs lack host encoder or viewer support"),
-                Line::from("             New viewer lacking active codec triggers auto-downgrade;"),
-                Line::from("             leaving auto-upgrades back to your preferred codec."),
-                Line::from("Actions:     f Force keyframe · c Copy ticket · s Save config.toml"),
-                Line::from("             a Switch audio · m Mute/unmute audio · r Repick screen"),
-                Line::from("             q / Ctrl+C Quit"),
-            ];
-            let footer = Line::from(Span::styled(
-                "Press Esc, q, or ? to close",
-                Style::default().fg(DIM),
-            ));
-            let inner_h = inner.height as usize;
-            let mut lines = Vec::new();
-            if inner_h == 0 {
-                return;
-            } else if inner_h == 1 {
-                lines.push(footer);
-            } else {
-                let body_room = inner_h - 1;
-                if body_room > body.len() {
-                    let pad = body_room - body.len();
-                    lines.extend(body);
-                    for _ in 0..pad {
-                        lines.push(Line::from(""));
-                    }
-                } else {
-                    lines.extend(body.into_iter().take(body_room));
-                }
-                lines.push(footer);
-            }
-            frame.render_widget(Paragraph::new(lines), inner);
+            let end = scroll.saturating_add(inner_h).min(total);
+            let lines: Vec<Line<'_>> = items
+                .into_iter()
+                .enumerate()
+                .skip(scroll)
+                .take(end.saturating_sub(scroll))
+                .map(|(i, (checked, label))| {
+                    let marker = if i == clamped_cursor { "▸" } else { " " };
+                    let box_str = if checked { "[x]" } else { "[ ]" };
+                    let style = if i == clamped_cursor {
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    Line::from(Span::styled(format!("{marker} {box_str} {label}"), style))
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(lines).block(block), popup);
         }
     }
 }

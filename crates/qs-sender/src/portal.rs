@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::io;
 use std::num::NonZero;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +16,7 @@ const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 
 const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(10);
-const DBUS_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+const DBUS_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -39,8 +38,8 @@ pub fn expected_request_path(sender: &str, handle_token: &str) -> String {
 
 pub fn parse_stream_size(raw: Option<(i32, i32)>) -> (Option<u32>, Option<u32>) {
     match raw {
-        Some((w, h)) if w > 0 && h > 0 => (Some(w as u32), Some(h as u32)),
-        _ => (None, None),
+        Some((w, h)) if w > 0 && h > 0 => (u32::try_from(w).ok(), u32::try_from(h).ok()),
+        Some(_) | None => (None, None),
     }
 }
 
@@ -49,6 +48,48 @@ pub fn resolve_restore_token(new_token: Option<String>) -> Option<String> {
     new_token.filter(|t| !t.trim().is_empty())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RaceOutcome<T> {
+    Ready(T),
+    Cancelled,
+    TimedOut,
+}
+
+async fn wait_for_cancel(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *cancel_rx.borrow() {
+            break;
+        }
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn race_cancel<T, F>(
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    timeout: Option<Duration>,
+    fut: F,
+) -> RaceOutcome<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if *cancel_rx.borrow() {
+        return RaceOutcome::Cancelled;
+    }
+    tokio::select! {
+        _ = wait_for_cancel(cancel_rx) => RaceOutcome::Cancelled,
+        res = async {
+            match timeout {
+                Some(t) => tokio::time::timeout(t, fut).await.ok(),
+                None => Some(fut.await),
+            }
+        } => match res {
+            Some(v) => RaceOutcome::Ready(v),
+            None => RaceOutcome::TimedOut,
+        }
+    }
+}
 async fn call_portal_request(
     conn: &Connection,
     method: &str,
@@ -57,6 +98,9 @@ async fn call_portal_request(
     timeout: Option<Duration>,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<HashMap<String, OwnedVariant>> {
+    if *cancel_rx.borrow() {
+        return Err(anyhow!("portal {method} cancelled"));
+    }
     let sender = sender_segment(conn)?;
     let req_path = expected_request_path(&sender, handle_token);
     let rule = MatchRule::builder()
@@ -78,10 +122,19 @@ async fn call_portal_request(
         method,
         body,
     );
-    let reply = tokio::time::timeout(DBUS_CALL_TIMEOUT, call_fut)
-        .await
-        .with_context(|| format!("portal {method} D-Bus call timed out"))?
-        .with_context(|| format!("portal {method} call failed"))?;
+    let reply = match race_cancel(cancel_rx, Some(DBUS_CALL_TIMEOUT), call_fut).await {
+        RaceOutcome::Ready(Ok(r)) => r,
+        RaceOutcome::Ready(Err(e)) => {
+            return Err(e).with_context(|| format!("portal {method} call failed"));
+        }
+        RaceOutcome::TimedOut => {
+            return Err(anyhow!("portal {method} D-Bus call timed out"));
+        }
+        RaceOutcome::Cancelled => {
+            close_request_path(conn, &req_path).await;
+            return Err(anyhow!("portal {method} cancelled"));
+        }
+    };
 
     let returned_path: OwnedObjectPath = reply.body().deserialize()?;
     if returned_path.as_str() != req_path {
@@ -93,39 +146,25 @@ async fn call_portal_request(
         ));
     }
 
-    let msg = tokio::select! {
-        _ = async {
-            loop {
-                if *cancel_rx.borrow() {
-                    break;
-                }
-                if cancel_rx.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            }
-        } => {
+    let msg = match race_cancel(cancel_rx, timeout, stream.next()).await {
+        RaceOutcome::Cancelled => {
             close_request_path(conn, &req_path).await;
             return Err(anyhow!("portal {method} cancelled"));
         }
-        res = async {
-            match timeout {
-                Some(t) => tokio::time::timeout(t, stream.next()).await.ok(),
-                None => Some(stream.next().await),
-            }
-        } => match res {
-            Some(Some(Ok(m))) => m,
-            Some(Some(Err(e))) => {
-                close_request_path(conn, &req_path).await;
-                return Err(e).with_context(|| format!("portal Response error for {method}"));
-            }
-            Some(None) => {
-                close_request_path(conn, &req_path).await;
-                return Err(anyhow!("portal Response stream ended unexpectedly for {method}"));
-            }
-            None => {
-                close_request_path(conn, &req_path).await;
-                return Err(anyhow!("portal {method} Response timed out"));
-            }
+        RaceOutcome::TimedOut => {
+            close_request_path(conn, &req_path).await;
+            return Err(anyhow!("portal {method} Response timed out"));
+        }
+        RaceOutcome::Ready(Some(Ok(m))) => m,
+        RaceOutcome::Ready(Some(Err(e))) => {
+            close_request_path(conn, &req_path).await;
+            return Err(e).with_context(|| format!("portal Response error for {method}"));
+        }
+        RaceOutcome::Ready(None) => {
+            close_request_path(conn, &req_path).await;
+            return Err(anyhow!(
+                "portal Response stream ended unexpectedly for {method}"
+            ));
         }
     };
 
@@ -169,7 +208,7 @@ pub struct ScreenCastSession {
     pub height: Option<u32>,
     pub restore_token: Option<String>,
     pub closed_rx: oneshot::Receiver<()>,
-    pw_fd: OwnedFd,
+    initial_pw_fd: Option<OwnedFd>,
     session_path: OwnedObjectPath,
     conn: Connection,
     closed_task: tokio::task::JoinHandle<()>,
@@ -181,6 +220,13 @@ impl Drop for ScreenCastSession {
         if !self.stopped {
             self.stopped = true;
             self.closed_task.abort();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let conn = self.conn.clone();
+                let session_path = self.session_path.clone();
+                handle.spawn(async move {
+                    close_session_path(&conn, &session_path).await;
+                });
+            }
         }
     }
 }
@@ -263,7 +309,7 @@ impl ScreenCastSession {
             height,
             restore_token: resolve_restore_token(new_restore_token),
             closed_rx,
-            pw_fd,
+            initial_pw_fd: Some(pw_fd),
             session_path,
             conn,
             closed_task,
@@ -334,33 +380,37 @@ impl ScreenCastSession {
             .and_then(|v| <(i32, i32)>::try_from(v.try_clone().ok()?).ok());
         let (width, height) = parse_stream_size(raw_size);
 
-        // 4. OpenPipeWireRemote
-        let empty_opts: HashMap<&str, Variant<'_>> = HashMap::new();
-        let fd_args = (session_path, empty_opts);
-        let fd_fut = conn.call_method(
-            Some(PORTAL_DEST),
-            PORTAL_PATH,
-            Some(SCREENCAST_IFACE),
-            "OpenPipeWireRemote",
-            &fd_args,
-        );
-        let fd_reply = tokio::time::timeout(DBUS_CALL_TIMEOUT, fd_fut)
-            .await
-            .context("OpenPipeWireRemote timed out")?
-            .context("OpenPipeWireRemote call failed")?;
-        let z_fd: zbus::OwnedFd = fd_reply
-            .body()
-            .deserialize()
-            .context("failed to decode PipeWire remote fd")?;
-        let pw_fd: OwnedFd = z_fd.into();
+        // 4. OpenPipeWireRemote (cancellable)
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("portal OpenPipeWireRemote cancelled"));
+        }
+        let pw_fd = match race_cancel(
+            cancel_rx,
+            Some(DBUS_CALL_TIMEOUT),
+            open_pipewire_remote_fd(conn, session_path),
+        )
+        .await
+        {
+            RaceOutcome::Ready(Ok(fd)) => fd,
+            RaceOutcome::Ready(Err(err)) => return Err(err),
+            RaceOutcome::TimedOut => return Err(anyhow!("OpenPipeWireRemote timed out")),
+            RaceOutcome::Cancelled => return Err(anyhow!("portal OpenPipeWireRemote cancelled")),
+        };
 
         Ok((node_id, width, height, new_restore_token, pw_fd))
     }
 
-    /// Duplicate the master PipeWire remote fd so dynamic video pipeline restarts
-    /// (e.g. AV1 -> H.264 switch) never invalidate the session fd.
-    pub fn clone_pw_fd(&self) -> io::Result<OwnedFd> {
-        self.pw_fd.try_clone()
+    /// Acquire a single-use PipeWire remote fd for a video pipeline.
+    /// The initial fd obtained during `start()` is moved out on the first call;
+    /// subsequent pipeline rebuilds request a fresh fd via `OpenPipeWireRemote`
+    /// so two `pipewiresrc` instances never share/corrupt a `dup()`'d socket.
+    pub async fn acquire_pw_fd(&mut self) -> Result<OwnedFd> {
+        let conn = &self.conn;
+        let session_path = &self.session_path;
+        acquire_pw_fd_with(&mut self.initial_pw_fd, || {
+            open_pipewire_remote_fd(conn, session_path)
+        })
+        .await
     }
 
     pub async fn close(mut self) {
@@ -370,29 +420,40 @@ impl ScreenCastSession {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_stream_size_and_restore_token_transitions() {
-        assert_eq!(parse_stream_size(None), (None, None));
-        assert_eq!(parse_stream_size(Some((0, 0))), (None, None));
-        assert_eq!(parse_stream_size(Some((-1, 1080))), (None, None));
-        assert_eq!(
-            parse_stream_size(Some((1920, 1080))),
-            (Some(1920), Some(1080))
-        );
-
-        assert_eq!(
-            resolve_restore_token(Some("abc".into())).as_deref(),
-            Some("abc")
-        );
-        assert_eq!(resolve_restore_token(Some("  ".into())), None);
-        assert_eq!(resolve_restore_token(None), None);
-        assert_eq!(
-            expected_request_path("1_42", "qs_start_1"),
-            "/org/freedesktop/portal/desktop/request/1_42/qs_start_1"
-        );
-    }
+async fn open_pipewire_remote_fd(
+    conn: &Connection,
+    session_path: &OwnedObjectPath,
+) -> Result<OwnedFd> {
+    let empty_opts: HashMap<&str, Variant<'_>> = HashMap::new();
+    let fd_args = (session_path, empty_opts);
+    let fd_fut = conn.call_method(
+        Some(PORTAL_DEST),
+        PORTAL_PATH,
+        Some(SCREENCAST_IFACE),
+        "OpenPipeWireRemote",
+        &fd_args,
+    );
+    let fd_reply = tokio::time::timeout(DBUS_CALL_TIMEOUT, fd_fut)
+        .await
+        .context("OpenPipeWireRemote timed out")?
+        .context("OpenPipeWireRemote call failed")?;
+    let z_fd: zbus::OwnedFd = fd_reply
+        .body()
+        .deserialize()
+        .context("failed to decode PipeWire remote fd")?;
+    Ok(z_fd.into())
 }
+
+async fn acquire_pw_fd_with<F, Fut>(initial: &mut Option<OwnedFd>, open_fresh: F) -> Result<OwnedFd>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<OwnedFd>>,
+{
+    if let Some(fd) = initial.take() {
+        return Ok(fd);
+    }
+    open_fresh().await
+}
+
+#[cfg(test)]
+mod tests;

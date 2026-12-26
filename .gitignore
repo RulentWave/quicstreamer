@@ -2,6 +2,7 @@
 /qa/browser/node_modules
 /qa/browser/test-results
 /qa/browser/playwright-report
+/logs
 .DS_Store
 *.swp
 *.swo

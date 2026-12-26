@@ -1,7 +1,10 @@
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use qs_proto::SessionTicket;
-use tracing_subscriber::{EnvFilter, fmt};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -27,14 +30,22 @@ struct Cli {
     /// Disable Iroh relay servers (direct/local loopback QA only)
     #[arg(long)]
     no_relays: bool,
+
+    /// Append debug logs to a file (uses RUST_LOG if set; keeps terminal at info)
+    #[arg(long)]
+    log_file: Option<PathBuf>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    fmt().with_env_filter(filter).init();
-
     let cli = Cli::parse();
+    qs_receiver::logging::init_receiver_logging(cli.log_file.as_deref())?;
+    tracing::debug!(
+        port = cli.port,
+        no_open = cli.no_open,
+        no_relays = cli.no_relays,
+        "Receiver logging initialized"
+    );
     let name = qs_receiver::iroh_client::validate_viewer_name(cli.name.as_deref())
         .map_err(anyhow::Error::msg)?;
     let validated_ticket = match cli.ticket.as_deref() {
@@ -42,9 +53,13 @@ async fn main() -> Result<()> {
             let trimmed = t.trim();
             let parsed = SessionTicket::decode(trimmed)
                 .context("invalid session ticket passed on command line")?;
-            Some(parsed.encode())
+            Some(
+                parsed
+                    .try_encode()
+                    .context("failed to re-encode validated session ticket")?,
+            )
         }
-        _ => None,
+        Some(_) | None => None,
     };
 
     let (addr, listener, router) =
@@ -74,3 +89,6 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("Shutting down receiver...");
 }
+
+#[cfg(test)]
+mod main_tests;

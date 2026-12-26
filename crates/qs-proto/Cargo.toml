@@ -2,7 +2,11 @@
 name = "qs-proto"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+
+[lints]
+workspace = true
 
 [dependencies]
 base64.workspace = true
@@ -15,5 +19,5 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]
-rand.workspace = true
+proptest.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util"] }

@@ -1,3 +1,8 @@
+use std::fmt;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU16, Ordering},
+};
 use std::time::Duration;
 
 use axum::{
@@ -17,6 +22,7 @@ use qs_proto::{AudioCodec, KeyframeReason, VideoCodec};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use crate::iroh_client::{
@@ -29,10 +35,18 @@ const STYLE_CSS: &str = include_str!("../ui/style.css");
 const PLAYER_JS: &str = include_str!("../ui/player.js");
 const AUDIO_WORKLET_JS: &str = include_str!("../ui/audio-worklet.js");
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
-/// Tight per-track queues keeping video latency `<100ms` while giving audio enough headroom
-/// to avoid silent drops during brief video-frame WebSocket bursts.
-const VIDEO_QUEUE_CAP: usize = 4;
-const AUDIO_QUEUE_CAP: usize = 24;
+
+/// Generous bounded per-track queues for reliable QUIC uni-stream delivery.
+pub const VIDEO_QUEUE_CAP: usize = 64;
+pub const AUDIO_QUEUE_CAP: usize = 64;
+
+/// Fail-closed three-state parse result for security-sensitive HTTP headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeaderState<T> {
+    Absent,
+    Valid(T),
+    InvalidOrDuplicate,
+}
 
 /// Loopback Host & Origin validation policy for the local control HTTP/WS server.
 #[derive(Debug, Clone)]
@@ -41,54 +55,104 @@ pub struct LocalOriginPolicy {
     csp: HeaderValue,
 }
 
+/// Allowed loopback hostnames matching `bind_ui_server`'s `127.0.0.1` listener.
+const ALLOWED_LOOPBACK_HOSTS: [&str; 2] = ["127.0.0.1", "localhost"];
+
 impl LocalOriginPolicy {
-    pub fn new(port: u16) -> Self {
+    pub fn try_new(port: u16) -> Result<Self, String> {
+        if port == 0 {
+            return Err("loopback UI port must be non-zero".into());
+        }
+        let connect_hosts = ALLOWED_LOOPBACK_HOSTS
+            .iter()
+            .map(|h| format!("ws://{h}:{port}"))
+            .collect::<Vec<_>>()
+            .join(" ");
         let csp_str = format!(
             "default-src 'none'; script-src 'self'; style-src 'self'; \
-             connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}; \
+             connect-src 'self' {connect_hosts}; \
              img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
         );
-        Self {
-            port,
-            csp: HeaderValue::from_str(&csp_str).expect("valid CSP header value"),
-        }
+        let csp = HeaderValue::from_str(&csp_str).map_err(|e| e.to_string())?;
+        Ok(Self { port, csp })
     }
 
-    pub fn port(&self) -> u16 {
+    pub const fn port(&self) -> u16 {
         self.port
     }
 
-    fn single_header<'a>(headers: &'a HeaderMap, name: &header::HeaderName) -> Option<&'a str> {
+    /// Parse a single security-sensitive header with strict fail-closed semantics:
+    /// missing -> `Absent`, malformed/non-ASCII/duplicate -> `InvalidOrDuplicate`.
+    pub fn parse_single_header<'a>(
+        headers: &'a HeaderMap,
+        name: &header::HeaderName,
+    ) -> HeaderState<&'a str> {
         let mut iter = headers.get_all(name).iter();
-        let first = iter.next()?.to_str().ok()?.trim();
+        let Some(first) = iter.next() else {
+            return HeaderState::Absent;
+        };
         if iter.next().is_some() {
-            return None;
+            return HeaderState::InvalidOrDuplicate;
         }
-        Some(first)
+        match first.to_str() {
+            Ok(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    HeaderState::InvalidOrDuplicate
+                } else {
+                    HeaderState::Valid(trimmed)
+                }
+            }
+            Err(_) => HeaderState::InvalidOrDuplicate,
+        }
     }
 
-    /// Normalize and validate that `Host` refers to loopback on the bound port.
-    pub fn validate_host(&self, headers: &HeaderMap) -> Option<String> {
-        let lower = Self::single_header(headers, &header::HOST)?.to_ascii_lowercase();
-        let allowed = [
-            format!("127.0.0.1:{}", self.port),
-            format!("localhost:{}", self.port),
-            format!("[::1]:{}", self.port),
-        ];
-        allowed.into_iter().find(|h| h == &lower)
+    /// Parse and validate that `Host` refers to loopback on the bound port.
+    pub fn parse_host(&self, headers: &HeaderMap) -> HeaderState<String> {
+        let raw = match Self::parse_single_header(headers, &header::HOST) {
+            HeaderState::Absent => return HeaderState::Absent,
+            HeaderState::InvalidOrDuplicate => return HeaderState::InvalidOrDuplicate,
+            HeaderState::Valid(s) => s.to_ascii_lowercase(),
+        };
+        let allowed = ALLOWED_LOOPBACK_HOSTS.map(|h| format!("{h}:{}", self.port));
+        match allowed.into_iter().find(|h| h == &raw) {
+            Some(host) => HeaderState::Valid(host),
+            None => HeaderState::InvalidOrDuplicate,
+        }
     }
 
-    /// Validate that `Origin` is present exactly once and strictly `http://<validated_host>`.
+    /// Parse `Origin` strictly as `http://<validated_host>`.
+    /// Classifies malformed/duplicate/present-without-valid-Host `Origin` as
+    /// `HeaderState::InvalidOrDuplicate`.
+    pub fn parse_origin(&self, headers: &HeaderMap) -> HeaderState<String> {
+        let origin = match Self::parse_single_header(headers, &header::ORIGIN) {
+            HeaderState::Absent => return HeaderState::Absent,
+            HeaderState::InvalidOrDuplicate => return HeaderState::InvalidOrDuplicate,
+            HeaderState::Valid(s) => s.to_ascii_lowercase(),
+        };
+        let host = match self.parse_host(headers) {
+            HeaderState::Valid(h) => h,
+            HeaderState::Absent | HeaderState::InvalidOrDuplicate => {
+                return HeaderState::InvalidOrDuplicate;
+            }
+        };
+        let expected = format!("http://{host}");
+        if origin == expected {
+            HeaderState::Valid(origin)
+        } else {
+            HeaderState::InvalidOrDuplicate
+        }
+    }
+
+    /// Returns `true` only when `Host` is a valid loopback host and `Origin`
+    /// is present exactly once matching `http://<host>`.
     pub fn validate_ws_origin(&self, headers: &HeaderMap) -> bool {
-        let Some(host) = self.validate_host(headers) else {
-            return false;
-        };
-        let Some(origin) =
-            Self::single_header(headers, &header::ORIGIN).map(|s| s.to_ascii_lowercase())
-        else {
-            return false;
-        };
-        origin == format!("http://{host}")
+        matches!(self.parse_origin(headers), HeaderState::Valid(_))
+    }
+
+    /// Returns `true` only when `Host` is a valid loopback host on the bound port.
+    pub fn validate_host(&self, headers: &HeaderMap) -> bool {
+        matches!(self.parse_host(headers), HeaderState::Valid(_))
     }
 }
 
@@ -99,23 +163,8 @@ pub struct AppState {
     pub origin_policy: LocalOriginPolicy,
 }
 
-async fn security_middleware(
-    State(state): State<AppState>,
-    req: Request<Body>,
-    next: Next,
-) -> Response {
-    if state.origin_policy.validate_host(req.headers()).is_none() {
-        return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
-    }
-    if req.uri().path() == "/ws" && !state.origin_policy.validate_ws_origin(req.headers()) {
-        return (StatusCode::FORBIDDEN, "Forbidden WebSocket origin").into_response();
-    }
-    let mut resp = next.run(req).await;
-    let headers = resp.headers_mut();
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        state.origin_policy.csp.clone(),
-    );
+fn apply_security_headers(headers: &mut HeaderMap, csp: &HeaderValue) {
+    headers.insert(header::CONTENT_SECURITY_POLICY, csp.clone());
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -125,6 +174,25 @@ async fn security_middleware(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+}
+
+async fn security_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if !state.origin_policy.validate_host(req.headers()) {
+        let mut resp = (StatusCode::FORBIDDEN, "Forbidden host").into_response();
+        apply_security_headers(resp.headers_mut(), &state.origin_policy.csp);
+        return resp;
+    }
+    if req.uri().path() == "/ws" && !state.origin_policy.validate_ws_origin(req.headers()) {
+        let mut resp = (StatusCode::FORBIDDEN, "Forbidden WebSocket origin").into_response();
+        apply_security_headers(resp.headers_mut(), &state.origin_policy.csp);
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    apply_security_headers(resp.headers_mut(), &state.origin_policy.csp);
     resp
 }
 
@@ -165,7 +233,7 @@ async fn serve_worklet() -> Response {
     static_asset("application/javascript; charset=utf-8", AUDIO_WORKLET_JS)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WsClientMsg {
     Connect {
@@ -183,6 +251,31 @@ enum WsClientMsg {
     },
 }
 
+impl fmt::Debug for WsClientMsg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connect {
+                ticket: _,
+                name,
+                supported_video,
+                supported_audio,
+            } => f
+                .debug_struct("Connect")
+                .field("ticket", &"[REDACTED]")
+                .field("name", name)
+                .field("supported_video", supported_video)
+                .field("supported_audio", supported_audio)
+                .finish(),
+            Self::Disconnect => f.write_str("Disconnect"),
+            Self::RequestKeyframe => f.write_str("RequestKeyframe"),
+            Self::ClientStats { decoded_fps } => f
+                .debug_struct("ClientStats")
+                .field("decoded_fps", decoded_fps)
+                .finish(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WsServerMsg {
@@ -193,8 +286,10 @@ enum WsServerMsg {
         state: &'static str,
         message: String,
     },
+    StreamStandby,
     VideoConfig {
         codec: &'static str,
+        session_epoch: u16,
         width: u32,
         height: u32,
         fps: u32,
@@ -206,15 +301,17 @@ enum WsServerMsg {
         channels: u8,
         frame_ms: u16,
     },
+    AudioMute {
+        muted: bool,
+    },
     Stats {
         rtt_ms: Option<u32>,
-        loss_pct: f32,
-        jitter_ms: u16,
         recv_kbps: u32,
         host_bitrate_kbps: u32,
         dropped_frames: u32,
         viewer_count: u16,
         active_codec: Option<&'static str>,
+        audio_muted: bool,
         decoded_fps: u16,
         path_kind: &'static str,
         path_label: String,
@@ -243,9 +340,6 @@ pub fn parse_video_codecs(names: &[String]) -> Vec<VideoCodec> {
             _ => {}
         }
     }
-    if out.is_empty() {
-        out.push(VideoCodec::H264);
-    }
     out
 }
 
@@ -261,10 +355,10 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Resp
     ws.on_upgrade(move |socket| handle_ws(socket, state))
 }
 
-/// Owned handle encapsulating a single receiver session and its dedicated channels
-/// so stale events/media can never cross session boundaries.
 struct ActiveSession {
+    cancel: CancellationToken,
     cmd_tx: mpsc::Sender<ConnectionCommand>,
+    decoded_fps: Arc<AtomicU16>,
     event_rx: mpsc::Receiver<ClientEvent>,
     video_rx: mpsc::Receiver<MediaPayload>,
     audio_rx: mpsc::Receiver<MediaPayload>,
@@ -273,16 +367,22 @@ struct ActiveSession {
 
 impl ActiveSession {
     fn spawn(opts: SessionOptions) -> Self {
+        let cancel = CancellationToken::new();
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let decoded_fps = Arc::new(AtomicU16::new(0));
         let (event_tx, event_rx) = mpsc::channel(64);
         let (video_tx, video_rx) = mpsc::channel(VIDEO_QUEUE_CAP);
         let (audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAP);
         let channels = MediaChannels { video_tx, audio_tx };
+        let task_cancel = cancel.clone();
+        let task_fps = Arc::clone(&decoded_fps);
         let task = tokio::spawn(async move {
-            run_receiver_session(opts, cmd_rx, event_tx, channels).await;
+            run_receiver_session(opts, cmd_rx, event_tx, channels, task_fps, task_cancel).await;
         });
         Self {
+            cancel,
             cmd_tx,
+            decoded_fps,
             event_rx,
             video_rx,
             audio_rx,
@@ -291,6 +391,7 @@ impl ActiveSession {
     }
 
     async fn shutdown(mut self) {
+        self.cancel.cancel();
         let _ = self.cmd_tx.try_send(ConnectionCommand::Disconnect);
         drop(self.cmd_tx);
         if tokio::time::timeout(SHUTDOWN_GRACE, &mut self.task)
@@ -306,8 +407,10 @@ impl ActiveSession {
 fn event_to_ws_msg(ev: ClientEvent) -> WsServerMsg {
     match ev {
         ClientEvent::Status { state, message } => WsServerMsg::Status { state, message },
+        ClientEvent::StreamStandby => WsServerMsg::StreamStandby,
         ClientEvent::VideoConfig(cfg) => WsServerMsg::VideoConfig {
             codec: cfg.codec.display_name(),
+            session_epoch: cfg.session_epoch.0,
             width: cfg.width,
             height: cfg.height,
             fps: cfg.fps,
@@ -325,26 +428,25 @@ fn event_to_ws_msg(ev: ClientEvent) -> WsServerMsg {
             channels: 2,
             frame_ms: 20,
         },
+        ClientEvent::AudioMuteChanged(muted) => WsServerMsg::AudioMute { muted },
         ClientEvent::Stats {
             rtt_ms,
-            loss_pct,
-            jitter_ms,
             recv_kbps,
             host_bitrate_kbps,
             dropped_frames,
             viewer_count,
             active_codec,
+            audio_muted,
             decoded_fps,
             path,
         } => WsServerMsg::Stats {
             rtt_ms,
-            loss_pct,
-            jitter_ms,
             recv_kbps,
             host_bitrate_kbps,
             dropped_frames,
             viewer_count,
-            active_codec: active_codec.map(|c| c.display_name()),
+            active_codec: active_codec.map(VideoCodec::display_name),
+            audio_muted,
             decoded_fps,
             path_kind: path.kind(),
             path_label: path.label(),
@@ -372,25 +474,22 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
     let mut active: Option<ActiveSession> = None;
 
     loop {
-        // Priority: state events -> browser control commands -> audio -> video.
-        // Shut down old session completely BEFORE spawning replacement session.
         let mut pending_connect: Option<SessionOptions> = None;
         let mut closed = false;
         let mut disconnect_now = false;
         {
-            let (mut ev_rx, mut aud_rx, mut vid_rx, cmd_tx) = match active.as_mut() {
+            let (mut ev_rx, mut aud_rx, mut vid_rx, cmd_tx, fps_atom) = match active.as_mut() {
                 Some(s) => (
                     Some(&mut s.event_rx),
                     Some(&mut s.audio_rx),
                     Some(&mut s.video_rx),
                     Some(s.cmd_tx.clone()),
+                    Some(Arc::clone(&s.decoded_fps)),
                 ),
-                None => (None, None, None, None),
+                None => (None, None, None, None, None),
             };
 
             tokio::select! {
-                biased;
-
                 ev = recv_rx_opt(&mut ev_rx) => {
                     if let Some(ev) = ev {
                         let msg = event_to_ws_msg(ev);
@@ -428,6 +527,16 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
                             supported_video,
                             supported_audio,
                         } => {
+                            let parsed_video = parse_video_codecs(&supported_video);
+                            if parsed_video.is_empty() {
+                                let err_msg = WsServerMsg::Error {
+                                    message: "No supported video codecs advertised by browser".into(),
+                                };
+                                if let Ok(json) = serde_json::to_string(&err_msg) {
+                                    let _ = ws_tx.send(Message::Text(json.into())).await;
+                                }
+                                continue;
+                            }
                             let opts = SessionOptions {
                                 ticket,
                                 viewer_name: name
@@ -436,7 +545,7 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
                                     .filter(|s| !s.is_empty())
                                     .map(ToOwned::to_owned)
                                     .or_else(|| state.default_name.clone()),
-                                supported_video: parse_video_codecs(&supported_video),
+                                supported_video: parsed_video,
                                 supported_audio: parse_audio_codecs(&supported_audio),
                                 use_relays: state.use_relays,
                             };
@@ -457,8 +566,8 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
                             }
                         }
                         WsClientMsg::ClientStats { decoded_fps } => {
-                            if let Some(tx) = cmd_tx.as_ref() {
-                                let _ = tx.try_send(ConnectionCommand::DecodedFps(decoded_fps));
+                            if let Some(fps) = fps_atom.as_ref() {
+                                fps.store(decoded_fps, Ordering::Relaxed);
                             }
                         }
                     }
@@ -492,8 +601,18 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
             }
             active = Some(ActiveSession::spawn(opts));
         } else if (disconnect_now || closed)
-            && let Some(old) = active.take()
+            && let Some(mut old) = active.take()
         {
+            if closed {
+                // Drain queued terminal events (e.g. host rejection errors) before shutdown.
+                for msg in drain_terminal_events(&mut old.event_rx) {
+                    if let Ok(json) = serde_json::to_string(&msg)
+                        && ws_tx.send(Message::Text(json.into())).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
             old.shutdown().await;
         }
     }
@@ -503,197 +622,13 @@ async fn handle_ws(socket: WebSocket, state: AppState) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tower::ServiceExt;
-
-    fn test_state(port: u16) -> AppState {
-        AppState {
-            default_name: Some("Tester".into()),
-            use_relays: false,
-            origin_policy: LocalOriginPolicy::new(port),
-        }
+fn drain_terminal_events(event_rx: &mut mpsc::Receiver<ClientEvent>) -> Vec<WsServerMsg> {
+    let mut out = Vec::new();
+    while let Ok(ev) = event_rx.try_recv() {
+        out.push(event_to_ws_msg(ev));
     }
-
-    #[test]
-    fn origin_policy_validates_loopback_host_and_exact_origin() {
-        let p = LocalOriginPolicy::new(4321);
-        let mut h = HeaderMap::new();
-        h.insert(header::HOST, "127.0.0.1:4321".parse().unwrap());
-        h.insert(header::ORIGIN, "http://127.0.0.1:4321".parse().unwrap());
-        assert!(p.validate_ws_origin(&h));
-
-        // Uppercase localhost normalizes cleanly.
-        h.insert(header::HOST, "LOCALHOST:4321".parse().unwrap());
-        h.insert(header::ORIGIN, "http://localhost:4321".parse().unwrap());
-        assert!(p.validate_ws_origin(&h));
-
-        // Cross-hostname loopback mismatch rejected.
-        h.insert(header::HOST, "127.0.0.1:4321".parse().unwrap());
-        h.insert(header::ORIGIN, "http://localhost:4321".parse().unwrap());
-        assert!(!p.validate_ws_origin(&h));
-
-        // Foreign origin rejected.
-        h.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
-        assert!(!p.validate_ws_origin(&h));
-
-        // Missing origin rejected.
-        h.remove(header::ORIGIN);
-        assert!(!p.validate_ws_origin(&h));
-
-        // Wrong port rejected.
-        h.insert(header::HOST, "127.0.0.1:9999".parse().unwrap());
-        h.insert(header::ORIGIN, "http://127.0.0.1:9999".parse().unwrap());
-        assert!(!p.validate_ws_origin(&h));
-
-        // Duplicate Origin header must be rejected.
-        h.insert(header::HOST, "127.0.0.1:4321".parse().unwrap());
-        h.insert(header::ORIGIN, "http://127.0.0.1:4321".parse().unwrap());
-        h.append(header::ORIGIN, "https://evil.example".parse().unwrap());
-        assert!(!p.validate_ws_origin(&h));
-
-        // DNS rebinding Host rejected.
-        h.insert(header::HOST, "evil.example:4321".parse().unwrap());
-        h.insert(header::ORIGIN, "http://evil.example:4321".parse().unwrap());
-        assert!(!p.validate_ws_origin(&h));
-    }
-
-    #[test]
-    fn stats_event_serializes_connection_path_fields() {
-        use qs_proto::ConnectionPath;
-        let cases = [
-            (
-                ConnectionPath::Direct("192.168.1.5:51234".into()),
-                "direct",
-                "Direct (192.168.1.5:51234)",
-            ),
-            (
-                ConnectionPath::Relay("use1-1.relay.n0.iroh.link".into()),
-                "relay",
-                "Relay (use1-1.relay.n0.iroh.link)",
-            ),
-            (
-                ConnectionPath::Custom("id:42".into()),
-                "custom",
-                "Custom (id:42)",
-            ),
-            (ConnectionPath::Unknown, "unknown", "Unknown"),
-        ];
-        for (path, expected_kind, expected_label) in cases {
-            let msg = event_to_ws_msg(ClientEvent::Stats {
-                rtt_ms: Some(1),
-                loss_pct: 0.0,
-                jitter_ms: 2,
-                recv_kbps: 1000,
-                host_bitrate_kbps: 2000,
-                dropped_frames: 0,
-                viewer_count: 1,
-                active_codec: Some(VideoCodec::Av1),
-                decoded_fps: 60,
-                path,
-            });
-            let json: serde_json::Value = serde_json::to_value(msg).unwrap();
-            assert_eq!(json["type"], "stats");
-            assert_eq!(json["path_kind"], expected_kind);
-            assert_eq!(json["path_label"], expected_label);
-        }
-    }
-
-    #[test]
-    fn codec_parsing_dedups_and_defaults() {
-        assert_eq!(
-            parse_video_codecs(&[
-                "AV1".into(),
-                "av01".into(),
-                "hevc".into(),
-                "H265".into(),
-                "hvc1".into(),
-                "H264".into(),
-                "vp09".into(),
-                "VP9".into(),
-            ]),
-            vec![
-                VideoCodec::Av1,
-                VideoCodec::H265,
-                VideoCodec::H264,
-                VideoCodec::Vp9,
-            ]
-        );
-        assert_eq!(parse_video_codecs(&[]), vec![VideoCodec::H264]);
-        assert_eq!(parse_audio_codecs(&["OPUS".into()]), vec![AudioCodec::Opus]);
-        assert_eq!(parse_audio_codecs(&["aac".into()]), vec![]);
-    }
-
-    #[tokio::test]
-    async fn static_routes_set_security_headers_and_reject_bad_host() {
-        let app = build_router(test_state(8080));
-        for path in ["/", "/style.css", "/player.js", "/audio-worklet.js"] {
-            let req = Request::builder()
-                .uri(path)
-                .header(header::HOST, "127.0.0.1:8080")
-                .body(Body::empty())
-                .unwrap();
-            let resp = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::OK, "path={path}");
-            let csp = resp
-                .headers()
-                .get(header::CONTENT_SECURITY_POLICY)
-                .unwrap()
-                .to_str()
-                .unwrap();
-            assert!(csp.contains("ws://127.0.0.1:8080"));
-            assert_eq!(
-                resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
-                "nosniff"
-            );
-            assert_eq!(
-                resp.headers().get(header::CACHE_CONTROL).unwrap(),
-                "no-store"
-            );
-            assert_eq!(
-                resp.headers().get(header::REFERRER_POLICY).unwrap(),
-                "no-referrer"
-            );
-        }
-
-        let bad_host = Request::builder()
-            .uri("/")
-            .header(header::HOST, "evil.example:8080")
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(
-            app.oneshot(bad_host).await.unwrap().status(),
-            StatusCode::FORBIDDEN
-        );
-    }
-
-    #[tokio::test]
-    async fn ws_rejects_foreign_missing_cross_host_and_duplicate_origin() {
-        let app = build_router(test_state(8080));
-        let cases: &[&[&str]] = &[
-            &["https://evil.example"],
-            &[],
-            &["http://localhost:8080"],
-            &["http://127.0.0.1:8080", "https://evil.example"],
-        ];
-        for origins in cases {
-            let mut b = Request::builder()
-                .uri("/ws")
-                .header(header::HOST, "127.0.0.1:8080")
-                .header(header::CONNECTION, "upgrade")
-                .header(header::UPGRADE, "websocket")
-                .header(header::SEC_WEBSOCKET_VERSION, "13")
-                .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==");
-            for o in *origins {
-                b = b.header(header::ORIGIN, *o);
-            }
-            let resp = app
-                .clone()
-                .oneshot(b.body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "origins={origins:?}");
-        }
-    }
+    out
 }
+
+#[cfg(test)]
+mod tests;

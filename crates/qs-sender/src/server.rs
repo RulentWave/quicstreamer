@@ -12,46 +12,27 @@ use iroh::{
     endpoint::{Connection, QuicTransportConfig, presets},
 };
 use qs_proto::{
-    ALPN, AbrConfig, AbrConfigError, AbrController, AudioConfig, BitrateMode, ClientControl,
-    CodecAvailability, CodecNegotiator, ConnectionPath, MEDIA_HEADER_LEN, MediaKind, PliThrottler,
-    ServerControl, SessionTicket, SessionToken, VideoCodec, VideoConfig, ViewerNetStats,
-    codec_availability, fragment_frame, read_control_msg, write_control_msg,
+    ALPN, AudioConfig, ClientControl, ConnectionPath, MediaFrameHeader, MediaKind, PliThrottler,
+    ServerControl, SessionEpoch, SessionTicket, SessionToken, StreamWelcome, VideoCodec,
+    VideoConfig, check_viewer_codec_compatibility, encode_uni_stream_preface, read_control_msg,
+    write_control_msg,
 };
 use rand::Rng;
-use tokio::sync::{Mutex, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-const DATAGRAM_RECV_BUF: usize = 4 * 1024 * 1024;
-const DATAGRAM_SEND_BUF: usize = 2 * 1024 * 1024;
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const PLI_MIN_INTERVAL: Duration = Duration::from_millis(250);
+const PING_MIN_INTERVAL: Duration = Duration::from_millis(100);
+const LIFECYCLE_QUEUE_CAP: usize = 32;
+const PONG_QUEUE_CAP: usize = 8;
+/// Per-viewer bounded reliable uni-stream queue capacity for video and audio.
+pub const VIEWER_MEDIA_QUEUE_CAP: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CodecState {
-    pub codec: VideoCodec,
-    pub generation: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BitrateState {
-    pub kbps: u32,
-    pub generation: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CodecChangeOutcome {
-    Switched(CodecState),
-    AlreadyActive,
-    PinnedByForceCodec(VideoCodec),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RollbackOutcome {
-    RolledBack(CodecState),
-    Superseded(CodecState),
-}
-
+/// Bounds guarding the host control plane against abusive connection floods.
 #[derive(Debug, Clone, Copy)]
 pub struct ServerLimits {
     pub max_pending_handshakes: usize,
@@ -71,70 +52,59 @@ impl Default for ServerLimits {
     }
 }
 
+/// Encoded frame submitted to [`BroadcastServer::send_frame`].
 #[derive(Debug, Clone)]
 pub struct MediaFrame {
     pub kind: MediaKind,
     pub codec_id: u8,
-    pub codec_generation: u64,
+    pub session_epoch: SessionEpoch,
     pub is_keyframe: bool,
     pub pts_us: u64,
     pub data: Bytes,
     pub video_config: Option<VideoConfig>,
 }
 
+/// Signals delivered from connected viewers to the host session loop.
 pub struct HostSignals {
-    pub codec_rx: watch::Receiver<CodecState>,
-    pub bitrate_rx: watch::Receiver<BitrateState>,
     pub pli_rx: mpsc::Receiver<()>,
 }
 
+/// Options used to bind a persistent-ticket [`BroadcastServer`].
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
     pub use_relays: bool,
-    pub preferred_codec: VideoCodec,
-    pub force_codec: Option<VideoCodec>,
-    pub host_supported_codecs: Vec<VideoCodec>,
-    pub abr_config: AbrConfig,
-    pub bitrate_mode: BitrateMode,
-    pub fixed_bitrate_kbps: u32,
-    pub active_audio: Option<AudioConfig>,
     pub limits: ServerLimits,
 }
 
 impl Default for ServerOptions {
     fn default() -> Self {
-        let abr_config = AbrConfig::default();
         Self {
             use_relays: true,
-            preferred_codec: VideoCodec::Av1,
-            force_codec: None,
-            host_supported_codecs: VideoCodec::ALL.to_vec(),
-            abr_config,
-            bitrate_mode: BitrateMode::Abr,
-            fixed_bitrate_kbps: abr_config.start_kbps,
-            active_audio: None,
             limits: ServerLimits::default(),
         }
     }
 }
 
-struct ViewerHandle {
-    name: Option<String>,
-    conn: Connection,
-    supported_video: Vec<VideoCodec>,
-    video_cfg_tx: watch::Sender<Option<VideoConfig>>,
-    audio_cfg_tx: watch::Sender<Option<AudioConfig>>,
-    stats_tx: watch::Sender<Option<ServerControl>>,
-    pong_tx: mpsc::Sender<ServerControl>,
-    last_path: ConnectionPath,
-    rtt_ms: Option<u32>,
-    loss_permille: u16,
-    jitter_ms: u16,
-    recv_kbps: u32,
-    dropped_frames: u32,
-    decoded_fps: u16,
+/// Immutable metadata describing an active `Live` broadcast session on the
+/// persistent ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSession {
+    pub session_epoch: SessionEpoch,
+    pub video_codec: VideoCodec,
+    pub bitrate_kbps: u32,
+    pub video_config: Option<VideoConfig>,
+    pub audio: Option<AudioConfig>,
+    pub audio_muted: bool,
 }
 
+/// Explicit broadcast lifecycle state making invalid Standby/Live combinations unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerStreamState {
+    Standby,
+    Live(LiveSession),
+}
+
+/// Snapshot of a single connected viewer for TUI display and QA assertions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewerPathInfo {
     pub id: u32,
@@ -149,15 +119,12 @@ pub struct ViewerPathInfo {
     pub decoded_fps: u16,
 }
 
+/// Outcome of transitioning from `Standby` to `Live`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServerStatusSnapshot {
-    pub bitrate_kbps: u32,
-    pub bitrate_mode: BitrateMode,
-    pub abr_config: AbrConfig,
-    pub preferred_codec: VideoCodec,
-    pub host_supported_codecs: Vec<VideoCodec>,
-    pub codec_state: CodecState,
-    pub viewers: Vec<ViewerPathInfo>,
+pub struct EnterLiveOutcome {
+    pub session_epoch: SessionEpoch,
+    pub compatible_viewers: usize,
+    pub rejected_viewers: usize,
 }
 
 pub fn selected_connection_path(conn: &Connection) -> ConnectionPath {
@@ -170,114 +137,6 @@ pub fn selected_connection_path(conn: &Connection) -> ConnectionPath {
     )
 }
 
-struct ServerShared {
-    session_token: SessionToken,
-    limits: ServerLimits,
-    handshake_permits: Arc<Semaphore>,
-    codec_tx: watch::Sender<CodecState>,
-    bitrate_tx: watch::Sender<BitrateState>,
-    pli_tx: mpsc::Sender<()>,
-    state: Mutex<ServerState>,
-}
-
-struct ServerState {
-    next_viewer_id: u32,
-    viewers: HashMap<u32, ViewerHandle>,
-    negotiator: CodecNegotiator,
-    active_codec: VideoCodec,
-    codec_generation: u64,
-    bitrate_generation: u64,
-    active_video: Option<VideoConfig>,
-    active_audio: Option<AudioConfig>,
-    abr: AbrController,
-    pli: PliThrottler,
-}
-
-impl ServerState {
-    fn desired_codec(&self) -> VideoCodec {
-        self.negotiator
-            .negotiate(self.viewers.values().map(|v| v.supported_video.as_slice()))
-    }
-
-    fn current_codec_state(&self) -> CodecState {
-        CodecState {
-            codec: self.active_codec,
-            generation: self.codec_generation,
-        }
-    }
-
-    fn current_bitrate_state(&self) -> BitrateState {
-        BitrateState {
-            kbps: self.abr.current_kbps(),
-            generation: self.bitrate_generation,
-        }
-    }
-
-    /// Single monotonic transition publisher for `CodecState` so `st.codec_generation`
-    /// and `codec_tx` can never diverge.
-    fn transition_codec_state(
-        &mut self,
-        codec_tx: &watch::Sender<CodecState>,
-        next_codec: VideoCodec,
-    ) -> CodecState {
-        self.active_codec = next_codec;
-        self.codec_generation = self.codec_generation.wrapping_add(1);
-        self.active_video = None;
-        let st = self.current_codec_state();
-        let _ = codec_tx.send(st);
-        st
-    }
-
-    fn publish_bitrate(
-        &mut self,
-        bitrate_tx: &watch::Sender<BitrateState>,
-        kbps: u32,
-    ) -> BitrateState {
-        self.bitrate_generation = self.bitrate_generation.wrapping_add(1);
-        let st = BitrateState {
-            kbps,
-            generation: self.bitrate_generation,
-        };
-        let _ = bitrate_tx.send(st);
-        st
-    }
-
-    fn apply_codec_if_changed(
-        &mut self,
-        codec_tx: &watch::Sender<CodecState>,
-    ) -> Option<(VideoCodec, CodecState)> {
-        let desired = self.desired_codec();
-        if desired != self.active_codec {
-            let prev = self.active_codec;
-            let st = self.transition_codec_state(codec_tx, desired);
-            Some((prev, st))
-        } else {
-            None
-        }
-    }
-
-    fn codec_availability_for(&self, codec: VideoCodec) -> CodecAvailability {
-        let host_has = self.negotiator.host_supported().contains(&codec);
-        codec_availability(
-            codec,
-            host_has,
-            self.viewers.values().map(|v| v.supported_video.as_slice()),
-        )
-    }
-
-    fn broadcast_video_config(&self, cfg: VideoConfig) {
-        for v in self.viewers.values() {
-            let _ = v.video_cfg_tx.send(Some(cfg.clone()));
-        }
-    }
-
-    fn broadcast_stats(&self, msg: ServerControl) {
-        for v in self.viewers.values() {
-            let _ = v.stats_tx.send(Some(msg.clone()));
-        }
-    }
-}
-
 pub fn generate_session_token() -> SessionToken {
     let mut token = [0u8; 16];
     rand::rng().fill_bytes(&mut token);
@@ -285,17 +144,343 @@ pub fn generate_session_token() -> SessionToken {
 }
 
 pub fn now_unix_us() -> u64 {
-    SystemTime::now()
+    let micros = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_micros() as u64
+        .as_micros();
+    u64::try_from(micros).unwrap_or(u64::MAX)
+}
+
+/// Per-viewer live media stream senders (dropped cleanly on `enter_standby`).
+struct ViewerMediaStreams {
+    video_tx: mpsc::Sender<Bytes>,
+    audio_tx: Option<mpsc::Sender<Bytes>>,
+    video_needs_keyframe: bool,
+    cancel: CancellationToken,
+}
+
+#[derive(Debug, Clone)]
+enum LifecycleMsg {
+    StreamStarted {
+        session_epoch: SessionEpoch,
+        video_codec: VideoCodec,
+        audio: Option<AudioConfig>,
+        audio_muted: bool,
+    },
+    StreamStandby {
+        viewer_count: u16,
+    },
+    VideoConfigReady(VideoConfig),
+    AudioMuteChanged {
+        muted: bool,
+    },
+}
+
+impl LifecycleMsg {
+    fn into_server_control(self) -> ServerControl {
+        match self {
+            Self::StreamStarted {
+                session_epoch,
+                video_codec,
+                audio,
+                audio_muted,
+            } => ServerControl::StreamStarted {
+                session_epoch,
+                video_codec,
+                audio,
+                audio_muted,
+            },
+            Self::StreamStandby { viewer_count } => ServerControl::StreamStandby { viewer_count },
+            Self::VideoConfigReady(cfg) => ServerControl::VideoConfigReady(cfg),
+            Self::AudioMuteChanged { muted } => ServerControl::AudioMuteChanged { muted },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecycleSendResult {
+    Sent,
+    Full,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriterExit {
+    Completed,
+    WriteFailed,
+}
+
+/// Prioritized per-viewer control egress separating mandatory lifecycle messages
+/// from coalesced `HostStats` and rate-limited `Pong` replies.
+#[derive(Clone)]
+struct ViewerControlTx {
+    lifecycle_tx: mpsc::Sender<LifecycleMsg>,
+    pong_tx: mpsc::Sender<ServerControl>,
+    stats_tx: watch::Sender<Option<ServerControl>>,
+}
+
+impl ViewerControlTx {
+    /// Enqueue a mandatory lifecycle transition, distinguishing full vs closed.
+    fn send_lifecycle(&self, msg: LifecycleMsg) -> LifecycleSendResult {
+        match self.lifecycle_tx.try_send(msg) {
+            Ok(()) => LifecycleSendResult::Sent,
+            Err(mpsc::error::TrySendError::Full(_)) => LifecycleSendResult::Full,
+            Err(mpsc::error::TrySendError::Closed(_)) => LifecycleSendResult::Closed,
+        }
+    }
+
+    fn send_stats(&self, msg: ServerControl) {
+        let _ = self.stats_tx.send(Some(msg));
+    }
+
+    fn send_pong(&self, msg: ServerControl) {
+        let _ = self.pong_tx.try_send(msg);
+    }
+}
+
+struct ViewerHandle {
+    name: Option<String>,
+    conn: Connection,
+    supported_video: Vec<VideoCodec>,
+    ctrl: ViewerControlTx,
+    reject_tx: Option<oneshot::Sender<String>>,
+    session_cancel: CancellationToken,
+    media: Option<ViewerMediaStreams>,
+    last_path: ConnectionPath,
+    last_ping_at: Option<Instant>,
+    rtt_ms: Option<u32>,
+    loss_permille: u16,
+    jitter_ms: u16,
+    recv_kbps: u32,
+    dropped_frames: u32,
+    decoded_fps: u16,
+}
+
+impl ViewerHandle {
+    fn close_media_streams(&mut self) {
+        if let Some(m) = self.media.take() {
+            m.cancel.cancel();
+            drop(m.video_tx);
+            drop(m.audio_tx);
+        }
+    }
+
+    fn trigger_reject(&mut self, reason: String) {
+        if let Some(tx) = self.reject_tx.take() {
+            let _ = tx.send(reason);
+        }
+    }
+
+    fn spawn_media_streams(
+        &mut self,
+        epoch: SessionEpoch,
+        enable_audio: bool,
+        bg_tasks: &mut JoinSet<()>,
+    ) {
+        self.close_media_streams();
+        reap_finished(bg_tasks);
+        let cancel = self.session_cancel.child_token();
+        let (video_tx, video_rx) = mpsc::channel::<Bytes>(VIEWER_MEDIA_QUEUE_CAP);
+        spawn_uni_stream_writer(
+            self.conn.clone(),
+            MediaKind::Video,
+            epoch,
+            video_rx,
+            cancel.clone(),
+            bg_tasks,
+        );
+        let audio_tx = if enable_audio {
+            let (tx, rx) = mpsc::channel::<Bytes>(VIEWER_MEDIA_QUEUE_CAP);
+            spawn_uni_stream_writer(
+                self.conn.clone(),
+                MediaKind::Audio,
+                epoch,
+                rx,
+                cancel.clone(),
+                bg_tasks,
+            );
+            Some(tx)
+        } else {
+            None
+        };
+        self.media = Some(ViewerMediaStreams {
+            video_tx,
+            audio_tx,
+            video_needs_keyframe: true,
+            cancel,
+        });
+    }
+}
+
+fn reap_finished(tasks: &mut JoinSet<()>) {
+    while tasks.try_join_next().is_some() {}
+}
+
+fn spawn_uni_stream_writer(
+    conn: Connection,
+    kind: MediaKind,
+    epoch: SessionEpoch,
+    mut rx: mpsc::Receiver<Bytes>,
+    cancel: CancellationToken,
+    bg_tasks: &mut JoinSet<()>,
+) {
+    bg_tasks.spawn(async move {
+        let mut stream = tokio::select! {
+            _ = cancel.cancelled() => return,
+            res = conn.open_uni() => match res {
+                Ok(s) => s,
+                Err(err) => {
+                    debug!("Failed opening {kind:?} uni-stream: {err}");
+                    return;
+                }
+            }
+        };
+        let preface = encode_uni_stream_preface(kind, epoch);
+        let write_preface = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let _ = stream.reset(0u32.into());
+                return;
+            }
+            res = stream.write_all(&preface) => res,
+        };
+        if let Err(err) = write_preface {
+            debug!("Failed writing {kind:?} stream preface: {err}");
+            return;
+        }
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    let _ = stream.reset(0u32.into());
+                    break;
+                }
+                item = rx.recv() => {
+                    let Some(frame_bytes) = item else {
+                        let _ = stream.finish();
+                        break;
+                    };
+                    let write_res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            let _ = stream.reset(0u32.into());
+                            break;
+                        }
+                        res = stream.write_all(&frame_bytes) => res,
+                    };
+                    if let Err(err) = write_res {
+                        debug!("Viewer {kind:?} uni-stream write ended: {err}");
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+struct ServerState {
+    next_viewer_id: u32,
+    next_epoch: SessionEpoch,
+    stream_state: ServerStreamState,
+    viewers: HashMap<u32, ViewerHandle>,
+    bg_tasks: JoinSet<()>,
+    pli: PliThrottler,
+}
+
+impl ServerState {
+    fn viewer_count_u16(&self) -> u16 {
+        u16::try_from(self.viewers.len()).unwrap_or(u16::MAX)
+    }
+
+    fn allocate_viewer_id(&mut self) -> Option<u32> {
+        let start = self.next_viewer_id.max(1);
+        for offset in 0..u32::MAX {
+            let candidate = start.wrapping_add(offset).max(1);
+            if !self.viewers.contains_key(&candidate) {
+                self.next_viewer_id = candidate.wrapping_add(1).max(1);
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn broadcast_lifecycle(&mut self, msg: &LifecycleMsg) {
+        let mut failed = Vec::new();
+        for (&id, v) in &self.viewers {
+            match v.ctrl.send_lifecycle(msg.clone()) {
+                LifecycleSendResult::Sent => {}
+                LifecycleSendResult::Full => failed.push((id, "lifecycle control queue saturated")),
+                LifecycleSendResult::Closed => failed.push((id, "lifecycle control writer closed")),
+            }
+        }
+        for (id, reason) in failed {
+            if let Some(mut v) = self.viewers.remove(&id) {
+                warn!("Disconnecting viewer #{id}: {reason}");
+                v.close_media_streams();
+                v.session_cancel.cancel();
+                let conn = v.conn;
+                reap_finished(&mut self.bg_tasks);
+                self.bg_tasks.spawn(async move {
+                    conn.close(1u32.into(), b"control overflow");
+                });
+            }
+        }
+    }
+
+    fn broadcast_stats(&self, msg: &ServerControl) {
+        for v in self.viewers.values() {
+            v.ctrl.send_stats(msg.clone());
+        }
+    }
+
+    fn welcome_for_current(&self) -> StreamWelcome {
+        match &self.stream_state {
+            ServerStreamState::Standby => StreamWelcome::Standby,
+            ServerStreamState::Live(live) => StreamWelcome::Live {
+                session_epoch: live.session_epoch,
+                video_codec: live.video_codec,
+                video_config: live.video_config.clone(),
+                audio: live.audio.clone(),
+                audio_muted: live.audio_muted,
+            },
+        }
+    }
+
+    fn request_keyframe_if_eligible(&mut self, viewer_id: u32, now: Instant) -> bool {
+        if !matches!(self.stream_state, ServerStreamState::Live(_)) {
+            return false;
+        }
+        if !self.viewers.contains_key(&viewer_id) {
+            return false;
+        }
+        self.pli.should_fire(now)
+    }
+
+    fn record_ping_and_should_pong(&mut self, viewer_id: u32, now: Instant) -> bool {
+        let Some(v) = self.viewers.get_mut(&viewer_id) else {
+            return false;
+        };
+        if let Some(last) = v.last_ping_at
+            && now.saturating_duration_since(last) < PING_MIN_INTERVAL
+        {
+            return false;
+        }
+        v.last_ping_at = Some(now);
+        true
+    }
+}
+
+struct ServerShared {
+    session_token: SessionToken,
+    limits: ServerLimits,
+    handshake_permits: Arc<Semaphore>,
+    pli_tx: mpsc::Sender<()>,
+    cancel: CancellationToken,
+    state: Mutex<ServerState>,
 }
 
 pub async fn bind_host_endpoint(use_relays: bool) -> Result<Endpoint> {
-    let tc = QuicTransportConfig::builder()
-        .datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUF))
-        .datagram_send_buffer_size(DATAGRAM_SEND_BUF)
-        .build();
+    let tc = QuicTransportConfig::builder().build();
     let builder = if use_relays {
         Endpoint::builder(presets::N0)
     } else {
@@ -350,122 +535,54 @@ async fn reject_connection(
     conn.close(1u32.into(), b"rejected");
 }
 
+/// Persistent-ticket Iroh broadcast server supporting `Standby <-> Live` transitions
+/// over dedicated reliable QUIC unidirectional streams.
 pub struct BroadcastServer {
     pub ticket: SessionTicket,
     endpoint: Endpoint,
     shared: Arc<ServerShared>,
     video_frame_id: AtomicU32,
     audio_frame_id: AtomicU32,
-    cancel_tx: watch::Sender<bool>,
+    cancel: CancellationToken,
     tasks: JoinSet<()>,
     stopped: bool,
 }
 
 impl BroadcastServer {
-    pub async fn start(
-        use_relays: bool,
-        preferred_codec: VideoCodec,
-        force_codec: Option<VideoCodec>,
-        abr_config: AbrConfig,
-        active_audio: Option<AudioConfig>,
-    ) -> Result<(Self, HostSignals)> {
-        Self::start_with_limits(
-            use_relays,
-            preferred_codec,
-            force_codec,
-            abr_config,
-            active_audio,
-            ServerLimits::default(),
-        )
-        .await
-    }
-
-    pub async fn start_with_limits(
-        use_relays: bool,
-        preferred_codec: VideoCodec,
-        force_codec: Option<VideoCodec>,
-        abr_config: AbrConfig,
-        active_audio: Option<AudioConfig>,
-        limits: ServerLimits,
-    ) -> Result<(Self, HostSignals)> {
-        Self::start_with_options(ServerOptions {
-            use_relays,
-            preferred_codec,
-            force_codec,
-            host_supported_codecs: VideoCodec::ALL.to_vec(),
-            abr_config,
-            bitrate_mode: BitrateMode::Abr,
-            fixed_bitrate_kbps: abr_config.start_kbps,
-            active_audio,
-            limits,
-        })
-        .await
-    }
-
-    pub async fn start_with_options(opts: ServerOptions) -> Result<(Self, HostSignals)> {
+    pub async fn start(opts: ServerOptions) -> Result<(Self, HostSignals)> {
         let endpoint = bind_host_endpoint(opts.use_relays).await?;
         let session_token = generate_session_token();
         let ticket = SessionTicket::new(endpoint.addr(), session_token);
-        let negotiator = CodecNegotiator::with_host_codecs(
-            opts.preferred_codec,
-            opts.force_codec,
-            opts.host_supported_codecs,
-        );
-        let initial_codec = negotiator.negotiate([] as [&[VideoCodec]; 0]);
-        let initial_state = CodecState {
-            codec: initial_codec,
-            generation: 1,
-        };
-        let mut abr = AbrController::new(opts.abr_config);
-        if opts.bitrate_mode == BitrateMode::Fixed {
-            abr.set_manual_bitrate(opts.fixed_bitrate_kbps);
-        }
-        let start_bitrate = BitrateState {
-            kbps: abr.current_kbps(),
-            generation: 1,
-        };
-
-        let (codec_tx, codec_rx) = watch::channel(initial_state);
-        let (bitrate_tx, bitrate_rx) = watch::channel(start_bitrate);
         let (pli_tx, pli_rx) = mpsc::channel(8);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let cancel = CancellationToken::new();
 
         let shared = Arc::new(ServerShared {
             session_token,
             limits: opts.limits,
             handshake_permits: Arc::new(Semaphore::new(opts.limits.max_pending_handshakes.max(1))),
-            codec_tx,
-            bitrate_tx,
             pli_tx,
+            cancel: cancel.clone(),
             state: Mutex::new(ServerState {
                 next_viewer_id: 1,
+                next_epoch: SessionEpoch(1),
+                stream_state: ServerStreamState::Standby,
                 viewers: HashMap::new(),
-                negotiator,
-                active_codec: initial_codec,
-                codec_generation: 1,
-                bitrate_generation: 1,
-                active_video: None,
-                active_audio: opts.active_audio,
-                abr,
-                pli: PliThrottler::default(),
+                bg_tasks: JoinSet::new(),
+                pli: PliThrottler::new(PLI_MIN_INTERVAL),
             }),
         });
 
         let mut tasks = JoinSet::new();
 
-        // Accept loop owning all per-viewer tasks inside a local JoinSet.
+        // Accept loop owning per-viewer tasks inside a local JoinSet.
         let accept_ep = endpoint.clone();
         let accept_shared = Arc::clone(&shared);
-        let mut accept_cancel = cancel_rx.clone();
+        let accept_cancel = cancel.clone();
         tasks.spawn(async move {
             let mut viewer_tasks = JoinSet::new();
             loop {
                 tokio::select! {
-                    _ = accept_cancel.changed() => {
-                        if *accept_cancel.borrow() {
-                            break;
-                        }
-                    }
+                    _ = accept_cancel.cancelled() => break,
                     Some(_) = viewer_tasks.join_next(), if !viewer_tasks.is_empty() => {}
                     incoming = accept_ep.accept() => {
                         let Some(incoming) = incoming else {
@@ -476,13 +593,13 @@ impl BroadcastServer {
                             continue;
                         };
                         let sh = Arc::clone(&accept_shared);
-                        let mut v_cancel = accept_cancel.clone();
+                        let v_cancel = accept_cancel.clone();
                         viewer_tasks.spawn(async move {
                             let conn = tokio::select! {
-                                _ = v_cancel.changed() => return,
+                                _ = v_cancel.cancelled() => return,
                                 res = tokio::time::timeout(sh.limits.handshake_timeout, incoming) => match res {
                                     Ok(Ok(c)) => c,
-                                    _ => return,
+                                    Ok(Err(_)) | Err(_) => return,
                                 },
                             };
                             if let Err(err) = handle_viewer_connection(conn, sh, permit).await {
@@ -499,53 +616,45 @@ impl BroadcastServer {
             .await;
         });
 
-        // ABR + HostStats tick loop with explicit cancellation exit.
-        let abr_shared = Arc::clone(&shared);
-        let mut abr_cancel = cancel_rx;
+        // Periodic HostStats + path telemetry tick loop.
+        let stats_shared = Arc::clone(&shared);
+        let stats_cancel = cancel.clone();
         tasks.spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(500));
             loop {
                 tokio::select! {
-                    _ = abr_cancel.changed() => {
-                        if *abr_cancel.borrow() {
-                            break;
-                        }
-                    }
+                    _ = stats_cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        let now = Instant::now();
-                        let mut st = abr_shared.state.lock().await;
-                        if let Some(kbps) = st.abr.step(now) {
-                            let _ = st.publish_bitrate(&abr_shared.bitrate_tx, kbps);
+                        let mut st = stats_shared.state.lock().await;
+                        if st.viewers.is_empty() {
+                            continue;
                         }
-                        if !st.viewers.is_empty() {
-                            for (&id, v) in st.viewers.iter_mut() {
-                                let cur = selected_connection_path(&v.conn);
-                                if cur != v.last_path {
-                                    let vname = v.name.as_deref().unwrap_or("anonymous");
-                                    if cur.is_degraded() {
-                                        warn!(
-                                            "Viewer #{id} ({vname}) path changed: {} -> {}",
-                                            v.last_path.label(),
-                                            cur.label()
-                                        );
-                                    } else {
-                                        info!(
-                                            "Viewer #{id} ({vname}) path changed: {} -> {}",
-                                            v.last_path.label(),
-                                            cur.label()
-                                        );
-                                    }
-                                    v.last_path = cur;
-                                }
+                        for (&id, v) in st.viewers.iter_mut() {
+                            let cur = selected_connection_path(&v.conn);
+                            if cur != v.last_path {
+                                let vname = v.name.as_deref().unwrap_or("anonymous");
+                                info!(
+                                    "Viewer #{id} ({vname}) path changed: {} -> {}",
+                                    v.last_path.label(),
+                                    cur.label()
+                                );
+                                v.last_path = cur;
                             }
-                            let viewer_count = u16::try_from(st.viewers.len()).unwrap_or(u16::MAX);
-                            let msg = ServerControl::HostStats {
-                                active_bitrate_kbps: st.abr.current_kbps(),
-                                viewer_count,
-                                active_codec: st.active_codec,
-                            };
-                            st.broadcast_stats(msg);
                         }
+                        let viewer_count = st.viewer_count_u16();
+                        let (active_bitrate_kbps, active_codec, audio_muted) = match &st.stream_state {
+                            ServerStreamState::Standby => (0, None, false),
+                            ServerStreamState::Live(live) => {
+                                (live.bitrate_kbps, Some(live.video_codec), live.audio_muted)
+                            }
+                        };
+                        let msg = ServerControl::HostStats {
+                            active_bitrate_kbps,
+                            viewer_count,
+                            active_codec,
+                            audio_muted,
+                        };
+                        st.broadcast_stats(&msg);
                     }
                 }
             }
@@ -558,227 +667,272 @@ impl BroadcastServer {
                 shared,
                 video_frame_id: AtomicU32::new(1),
                 audio_frame_id: AtomicU32::new(1),
-                cancel_tx,
+                cancel,
                 tasks,
                 stopped: false,
             },
-            HostSignals {
-                codec_rx,
-                bitrate_rx,
-                pli_rx,
-            },
+            HostSignals { pli_rx },
         ))
     }
 
-    pub async fn send_frame(&self, frame: MediaFrame) {
-        let (frame_id, conns) = {
-            let mut st = self.shared.state.lock().await;
-            if frame.kind == MediaKind::Video {
-                // Reject stale-generation / wrong-codec frames BEFORE advancing frame_id
-                // or mutating active_video.
-                if frame.codec_generation != st.codec_generation
-                    || frame.codec_id != st.active_codec.id()
-                {
-                    return;
-                }
-                if let Some(ref cfg) = frame.video_config
-                    && cfg.codec == st.active_codec
-                    && st.active_video.as_ref() != Some(cfg)
-                {
-                    st.active_video = Some(cfg.clone());
-                    st.broadcast_video_config(cfg.clone());
-                }
+    /// Reserve the next monotonic [`SessionEpoch`] before initializing local
+    /// capture/encoder pipelines, so failed starts never disturb connected viewers.
+    pub async fn reserve_epoch(&self) -> SessionEpoch {
+        let mut st = self.shared.state.lock().await;
+        let epoch = st.next_epoch;
+        st.next_epoch = epoch.next();
+        epoch
+    }
+
+    /// Transition from `Standby` into `Live` using a pre-reserved [`SessionEpoch`]
+    /// on the same persistent ticket.
+    pub async fn enter_live_with_epoch(
+        &self,
+        epoch: SessionEpoch,
+        video_codec: VideoCodec,
+        bitrate_kbps: u32,
+        audio: Option<AudioConfig>,
+        audio_muted: bool,
+    ) -> EnterLiveOutcome {
+        let mut st = self.shared.state.lock().await;
+        st.pli.reset();
+
+        let mut incompatible = Vec::new();
+        for (&id, v) in &st.viewers {
+            if let Err(err) = check_viewer_codec_compatibility(video_codec, &v.supported_video) {
+                incompatible.push((id, err.to_string()));
             }
-            let conns: Vec<Connection> = st.viewers.values().map(|v| v.conn.clone()).collect();
-            if conns.is_empty() {
+        }
+        let rejected_viewers = incompatible.len();
+        let fallback_close_delay = self
+            .shared
+            .limits
+            .control_write_timeout
+            .saturating_add(Duration::from_millis(750));
+        for (id, reason) in incompatible {
+            if let Some(mut v) = st.viewers.remove(&id) {
+                v.close_media_streams();
+                v.trigger_reject(reason);
+                v.session_cancel.cancel();
+                let conn = v.conn;
+                reap_finished(&mut st.bg_tasks);
+                st.bg_tasks.spawn(async move {
+                    tokio::time::sleep(fallback_close_delay).await;
+                    conn.close(1u32.into(), b"rejected");
+                });
+            }
+        }
+
+        let enable_audio = audio.is_some();
+        let mut bg_tasks = std::mem::take(&mut st.bg_tasks);
+        for v in st.viewers.values_mut() {
+            v.spawn_media_streams(epoch, enable_audio, &mut bg_tasks);
+        }
+        st.bg_tasks = bg_tasks;
+
+        let started_msg = LifecycleMsg::StreamStarted {
+            session_epoch: epoch,
+            video_codec,
+            audio: audio.clone(),
+            audio_muted,
+        };
+        st.broadcast_lifecycle(&started_msg);
+        let compatible_viewers = st.viewers.len();
+        st.stream_state = ServerStreamState::Live(LiveSession {
+            session_epoch: epoch,
+            video_codec,
+            bitrate_kbps,
+            video_config: None,
+            audio,
+            audio_muted,
+        });
+        EnterLiveOutcome {
+            session_epoch: epoch,
+            compatible_viewers,
+            rejected_viewers,
+        }
+    }
+
+    /// Convenience wrapper allocating a fresh [`SessionEpoch`] and entering `Live`.
+    pub async fn enter_live(
+        &self,
+        video_codec: VideoCodec,
+        bitrate_kbps: u32,
+        audio: Option<AudioConfig>,
+        audio_muted: bool,
+    ) -> EnterLiveOutcome {
+        let epoch = self.reserve_epoch().await;
+        self.enter_live_with_epoch(epoch, video_codec, bitrate_kbps, audio, audio_muted)
+            .await
+    }
+
+    /// Return the server to `Standby` on the same persistent ticket, closing
+    /// live media uni-streams while keeping viewers connected on the control stream.
+    pub async fn enter_standby(&self) {
+        let mut st = self.shared.state.lock().await;
+        st.stream_state = ServerStreamState::Standby;
+        for v in st.viewers.values_mut() {
+            v.close_media_streams();
+        }
+        let msg = LifecycleMsg::StreamStandby {
+            viewer_count: st.viewer_count_u16(),
+        };
+        st.broadcast_lifecycle(&msg);
+    }
+
+    /// Toggle soft audio mute while `Live` without stopping PipeWire or closing uni-streams.
+    /// No-op when the server is in `Standby`.
+    pub async fn set_audio_muted(&self, muted: bool) {
+        let mut st = self.shared.state.lock().await;
+        if let ServerStreamState::Live(ref mut live) = st.stream_state {
+            live.audio_muted = muted;
+            st.broadcast_lifecycle(&LifecycleMsg::AudioMuteChanged { muted });
+        }
+    }
+
+    /// Encode a frame once into a shared [`Bytes`] handle outside the server mutex
+    /// and fan it out to connected viewers' bounded reliable uni-stream queues.
+    pub async fn send_frame(&self, frame: MediaFrame) {
+        // Phase 1: briefly validate metadata & publish new VideoConfig before encoding.
+        let frame_id = {
+            let mut st = self.shared.state.lock().await;
+            let live = match st.stream_state {
+                ServerStreamState::Standby => return,
+                ServerStreamState::Live(ref mut live) => live,
+            };
+            if frame.session_epoch != live.session_epoch {
                 return;
             }
-            let fid = match frame.kind {
+            let maybe_cfg = match frame.kind {
+                MediaKind::Video => {
+                    if frame.codec_id != live.video_codec.id() {
+                        return;
+                    }
+                    if let Some(ref cfg) = frame.video_config
+                        && cfg.codec == live.video_codec
+                        && cfg.session_epoch == live.session_epoch
+                        && live.video_config.as_ref() != Some(cfg)
+                    {
+                        live.video_config = Some(cfg.clone());
+                        Some(LifecycleMsg::VideoConfigReady(cfg.clone()))
+                    } else {
+                        None
+                    }
+                }
+                MediaKind::Audio => {
+                    let Some(ref audio) = live.audio else {
+                        return;
+                    };
+                    if live.audio_muted || frame.codec_id != audio.codec.id() {
+                        return;
+                    }
+                    None
+                }
+            };
+            if let Some(msg) = maybe_cfg {
+                st.broadcast_lifecycle(&msg);
+            }
+            if st.viewers.is_empty() {
+                return;
+            }
+            match frame.kind {
                 MediaKind::Video => self.video_frame_id.fetch_add(1, Ordering::Relaxed),
                 MediaKind::Audio => self.audio_frame_id.fetch_add(1, Ordering::Relaxed),
-            };
-            (fid, conns)
+            }
         };
 
-        // Cache fragmented Vec<Bytes> per MTU so multiple viewers share refcounted buffers.
-        let mut cache: HashMap<usize, Vec<Bytes>> = HashMap::with_capacity(1);
-        for conn in conns {
-            let Some(max_raw) = conn.max_datagram_size() else {
-                continue;
-            };
-            let max_dg = max_raw.min(1200);
-            if max_dg <= MEDIA_HEADER_LEN {
-                continue;
+        // Phase 2: allocate and copy frame payload into shared immutable Bytes without holding lock.
+        let hdr = match MediaFrameHeader::try_new(
+            frame.kind,
+            frame.is_keyframe,
+            frame.codec_id,
+            frame.session_epoch,
+            frame_id,
+            frame.data.len(),
+            frame.pts_us,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                warn!("Skipping invalid outgoing {:?} frame: {err}", frame.kind);
+                return;
             }
-            let frags = match cache.entry(max_dg) {
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    match fragment_frame(
-                        frame.kind,
-                        frame.codec_id,
-                        frame.is_keyframe,
-                        frame_id,
-                        frame.pts_us,
-                        &frame.data,
-                        max_dg,
-                    ) {
-                        Ok(list) => e.insert(list),
-                        Err(err) => {
-                            debug!("Skipping {:?} frame for MTU {max_dg}: {err}", frame.kind);
+        };
+        let shared_bytes = match hdr.encode_frame(&frame.data) {
+            Ok(b) => b,
+            Err(err) => {
+                warn!("Failed encoding outgoing {:?} frame: {err}", frame.kind);
+                return;
+            }
+        };
+
+        // Phase 3: briefly re-lock, verify still Live on same epoch/codec, and fan out.
+        let should_request_pli = {
+            let mut st = self.shared.state.lock().await;
+            let live = match st.stream_state {
+                ServerStreamState::Standby => return,
+                ServerStreamState::Live(ref live) => live,
+            };
+            if frame.session_epoch != live.session_epoch {
+                return;
+            }
+            match frame.kind {
+                MediaKind::Video if frame.codec_id != live.video_codec.id() => return,
+                MediaKind::Audio => {
+                    let Some(ref audio) = live.audio else {
+                        return;
+                    };
+                    if live.audio_muted || frame.codec_id != audio.codec.id() {
+                        return;
+                    }
+                }
+                MediaKind::Video => {}
+            }
+            let mut need_pli = false;
+            for v in st.viewers.values_mut() {
+                let Some(ref mut media) = v.media else {
+                    continue;
+                };
+                match frame.kind {
+                    MediaKind::Video => {
+                        if media.video_needs_keyframe && !frame.is_keyframe {
                             continue;
+                        }
+                        match media.video_tx.try_send(shared_bytes.clone()) {
+                            Ok(()) => {
+                                if frame.is_keyframe {
+                                    media.video_needs_keyframe = false;
+                                }
+                            }
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                media.video_needs_keyframe = true;
+                                need_pli = true;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {}
+                        }
+                    }
+                    MediaKind::Audio => {
+                        if let Some(ref atx) = media.audio_tx {
+                            let _ = atx.try_send(shared_bytes.clone());
                         }
                     }
                 }
-            };
-            for dg in frags.iter() {
-                if let Err(err) = conn.send_datagram(dg.clone()) {
-                    debug!("Dropping datagram for viewer {}: {err}", conn.remote_id());
-                    break;
-                }
             }
+            need_pli && st.pli.should_fire(Instant::now())
+        };
+        if should_request_pli {
+            let _ = self.shared.pli_tx.try_send(());
         }
     }
 
-    /// Restore the codec state for an already-running `VideoPipeline` using a
-    /// strictly monotonic generation bump, only if `expected_generation` is still
-    /// current (prevents both ABA generation rewinds and clobbering newer switches).
-    pub async fn restore_running_codec(
-        &self,
-        codec: VideoCodec,
-        expected_generation: u64,
-    ) -> Option<CodecState> {
-        let mut st = self.shared.state.lock().await;
-        if st.codec_generation != expected_generation {
-            return None;
-        }
-        Some(st.transition_codec_state(&self.shared.codec_tx, codec))
-    }
-
-    /// Force an active codec state transition with a new generation (for restarted encoders).
-    pub async fn force_codec_state(&self, codec: VideoCodec) -> CodecState {
-        let mut st = self.shared.state.lock().await;
-        st.transition_codec_state(&self.shared.codec_tx, codec)
-    }
-
-    /// Roll back codec state after a failed pipeline rebuild. If `revert_preferred`
-    /// is provided as `(failed_preferred, prev_preferred)` and `negotiator.preferred()`
-    /// still matches `failed_preferred`, restores `prev_preferred` even when a viewer
-    /// joined/left mid-rebuild (cannot disturb the stricter viewer's active codec and
-    /// prevents auto-upgrading to a broken encoder later). Only transitions
-    /// `active_codec`/`codec_generation` when `st.codec_generation == failed_gen`.
-    pub async fn rollback_codec_if_current(
-        &self,
-        failed_gen: u64,
-        revert_preferred: Option<(VideoCodec, VideoCodec)>,
-    ) -> RollbackOutcome {
-        let mut st = self.shared.state.lock().await;
-        if let Some((failed_pref, prev_pref)) = revert_preferred
-            && st.negotiator.preferred() == failed_pref
-        {
-            st.negotiator.set_preferred(prev_pref);
-        }
-        if st.codec_generation != failed_gen {
-            return RollbackOutcome::Superseded(st.current_codec_state());
-        }
-        let target = st.desired_codec();
-        RollbackOutcome::RolledBack(st.transition_codec_state(&self.shared.codec_tx, target))
-    }
-
-    /// Update the active audio configuration and notify all connected viewers.
-    pub async fn set_audio_config(&self, cfg: Option<AudioConfig>) {
-        let mut st = self.shared.state.lock().await;
-        st.active_audio = cfg.clone();
-        for v in st.viewers.values() {
-            let _ = v.audio_cfg_tx.send(cfg.clone());
-        }
-    }
-
-    /// Update the preferred codec if host and every connected viewer support it.
-    /// Returns `Err(CodecAvailability)` when the codec is unavailable (grayed out).
-    pub async fn set_preferred_codec(
-        &self,
-        codec: VideoCodec,
-    ) -> Result<CodecChangeOutcome, CodecAvailability> {
-        let mut st = self.shared.state.lock().await;
-        if let Some(forced) = st.negotiator.force_codec() {
-            return Ok(CodecChangeOutcome::PinnedByForceCodec(forced));
-        }
-        let avail = st.codec_availability_for(codec);
-        if avail != CodecAvailability::Available {
-            return Err(avail);
-        }
-        st.negotiator.set_preferred(codec);
-        match st.apply_codec_if_changed(&self.shared.codec_tx) {
-            Some((_, next)) => Ok(CodecChangeOutcome::Switched(next)),
-            None => Ok(CodecChangeOutcome::AlreadyActive),
-        }
-    }
-
-    /// Switch between ABR (Auto) and Fixed (Manual) bitrate modes.
-    pub async fn set_bitrate_mode(&self, mode: BitrateMode) -> BitrateState {
-        let mut st = self.shared.state.lock().await;
-        if let Some(kbps) = st.abr.set_mode(mode) {
-            return st.publish_bitrate(&self.shared.bitrate_tx, kbps);
-        }
-        st.current_bitrate_state()
-    }
-
-    /// Pin a fixed manual video bitrate (also switches mode to `BitrateMode::Fixed`).
-    pub async fn set_fixed_bitrate(&self, kbps: u32) -> BitrateState {
-        let mut st = self.shared.state.lock().await;
-        if let Some(applied) = st.abr.set_manual_bitrate(kbps) {
-            return st.publish_bitrate(&self.shared.bitrate_tx, applied);
-        }
-        st.current_bitrate_state()
-    }
-
-    /// Update ABR min/max bounds and immediately clamp the active bitrate when in ABR mode.
-    pub async fn set_abr_bounds(
-        &self,
-        min_kbps: u32,
-        max_kbps: u32,
-    ) -> Result<BitrateState, AbrConfigError> {
-        let mut st = self.shared.state.lock().await;
-        if let Some(applied) = st.abr.set_bounds(min_kbps, max_kbps)? {
-            return Ok(st.publish_bitrate(&self.shared.bitrate_tx, applied));
-        }
-        Ok(st.current_bitrate_state())
-    }
-
-    /// Advance `codec_generation`, clear cached `VideoConfig`, and publish on `codec_tx`
-    /// for in-place pipeline rebuilds (so `codec_rx` never lags behind `st.codec_generation`).
-    pub async fn bump_video_generation(&self) -> CodecState {
-        let mut st = self.shared.state.lock().await;
-        let codec = st.active_codec;
-        st.transition_codec_state(&self.shared.codec_tx, codec)
-    }
-
-    /// Trigger an immediate keyframe request on the PLI signal channel.
-    pub fn trigger_keyframe(&self) {
-        let _ = self.shared.pli_tx.try_send(());
-    }
-
-    pub async fn status_summary(&self) -> (usize, u32, CodecState) {
+    pub async fn viewers_snapshot(&self) -> Vec<ViewerPathInfo> {
         let st = self.shared.state.lock().await;
-        (
-            st.viewers.len(),
-            st.abr.current_kbps(),
-            CodecState {
-                codec: st.active_codec,
-                generation: st.codec_generation,
-            },
-        )
-    }
-
-    pub async fn status_snapshot(&self) -> ServerStatusSnapshot {
-        let st = self.shared.state.lock().await;
-        let mut viewers: Vec<ViewerPathInfo> = st
+        let mut out: Vec<ViewerPathInfo> = st
             .viewers
             .iter()
             .map(|(&id, v)| ViewerPathInfo {
                 id,
                 name: v.name.clone(),
-                path: selected_connection_path(&v.conn),
+                path: v.last_path.clone(),
                 supported_video: v.supported_video.clone(),
                 rtt_ms: v.rtt_ms,
                 loss_permille: v.loss_permille,
@@ -788,74 +942,45 @@ impl BroadcastServer {
                 decoded_fps: v.decoded_fps,
             })
             .collect();
-        viewers.sort_by_key(|info| info.id);
-        ServerStatusSnapshot {
-            bitrate_kbps: st.abr.current_kbps(),
-            bitrate_mode: st.abr.mode(),
-            abr_config: st.abr.config(),
-            preferred_codec: st.negotiator.preferred(),
-            host_supported_codecs: st.negotiator.host_supported().to_vec(),
-            codec_state: CodecState {
-                codec: st.active_codec,
-                generation: st.codec_generation,
-            },
-            viewers,
-        }
+        out.sort_by_key(|v| v.id);
+        out
     }
 
-    pub async fn viewer_paths(&self) -> Vec<ViewerPathInfo> {
-        self.status_snapshot().await.viewers
+    pub async fn stream_state(&self) -> ServerStreamState {
+        self.shared.state.lock().await.stream_state.clone()
+    }
+
+    pub async fn viewer_count(&self) -> usize {
+        self.shared.state.lock().await.viewers.len()
     }
 
     pub async fn shutdown(mut self) {
         self.stopped = true;
-        let _ = self.cancel_tx.send(true);
-        self.endpoint.close().await;
+        self.cancel.cancel();
+        let mut bg_tasks = {
+            let mut st = self.shared.state.lock().await;
+            for (_, mut v) in st.viewers.drain() {
+                v.close_media_streams();
+                v.session_cancel.cancel();
+                v.conn.close(0u32.into(), b"host shutdown");
+            }
+            std::mem::take(&mut st.bg_tasks)
+        };
         let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
-            while self.tasks.join_next().await.is_some() {}
+            while bg_tasks.join_next().await.is_some() {}
         })
         .await;
-        self.tasks.abort_all();
+        bg_tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
+        self.endpoint.close().await;
     }
 }
 
 impl Drop for BroadcastServer {
     fn drop(&mut self) {
-        if self.stopped {
-            return;
-        }
-        self.stopped = true;
-        let _ = self.cancel_tx.send(true);
-        self.tasks.abort_all();
-    }
-}
-
-async fn unregister_viewer(shared: &ServerShared, viewer_id: u32) {
-    let mut st = shared.state.lock().await;
-    let removed = st.viewers.remove(&viewer_id);
-    st.abr.remove_viewer(viewer_id);
-    if let Some(v) = removed {
-        info!(
-            "Viewer #{viewer_id} ({}) left ({} remaining)",
-            v.name.as_deref().unwrap_or("anonymous"),
-            st.viewers.len()
-        );
-    }
-    if let Some((prev, next)) = st.apply_codec_if_changed(&shared.codec_tx) {
-        if next.codec == st.negotiator.preferred() {
-            info!(
-                "Auto-upgrading codec {} -> {} (all viewers now support preferred codec, gen {})",
-                prev.display_name(),
-                next.codec.display_name(),
-                next.generation
-            );
-        } else {
-            info!(
-                "Switching encoder codec {} -> {} (gen {})",
-                prev.display_name(),
-                next.codec.display_name(),
-                next.generation
-            );
+        if !self.stopped {
+            self.cancel.cancel();
+            self.tasks.abort_all();
         }
     }
 }
@@ -865,177 +990,278 @@ async fn handle_viewer_connection(
     shared: Arc<ServerShared>,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
-    let hs_timeout = shared.limits.handshake_timeout;
-    let wr_timeout = shared.limits.control_write_timeout;
-
     let (mut send_ctrl, mut recv_ctrl) =
-        match tokio::time::timeout(hs_timeout, conn.accept_bi()).await {
-            Ok(Ok(streams)) => streams,
-            _ => return Ok(()),
-        };
+        tokio::time::timeout(shared.limits.handshake_timeout, conn.accept_bi())
+            .await
+            .context("accept_bi timed out")??;
 
-    let hello: ClientControl =
-        match tokio::time::timeout(hs_timeout, read_control_msg(&mut recv_ctrl)).await {
-            Ok(Ok(m)) => m,
-            _ => return Ok(()),
-        };
+    let hello: ClientControl = tokio::time::timeout(
+        shared.limits.handshake_timeout,
+        read_control_msg(&mut recv_ctrl),
+    )
+    .await
+    .context("reading Hello timed out")??;
 
     let (token, viewer_name, supported_video) = match hello {
         ClientControl::Hello {
             session_token,
             viewer_name,
             supported_video,
-            ..
+            supported_audio: _,
         } => (session_token, viewer_name, supported_video),
-        _ => {
-            reject_connection(&conn, &mut send_ctrl, "Expected Hello", wr_timeout).await;
-            drop(permit);
+        ClientControl::RequestKeyframe { .. }
+        | ClientControl::ReceiverStats { .. }
+        | ClientControl::Ping { .. } => {
+            reject_connection(
+                &conn,
+                &mut send_ctrl,
+                "expected Hello as first message",
+                shared.limits.control_write_timeout,
+            )
+            .await;
             return Ok(());
         }
     };
 
-    // Constant-time, lock-free authentication check (zero mutex held across I/O).
     if !shared.session_token.verify(&token) {
-        warn!(
-            "Rejected connection from {} (bad session token)",
-            conn.remote_id()
-        );
-        reject_connection(&conn, &mut send_ctrl, "Invalid session token", wr_timeout).await;
-        drop(permit);
+        reject_connection(
+            &conn,
+            &mut send_ctrl,
+            "invalid session token",
+            shared.limits.control_write_timeout,
+        )
+        .await;
         return Ok(());
     }
 
-    let (pong_tx, mut pong_rx) = mpsc::channel::<ServerControl>(16);
-    let reg_result = {
+    let (lifecycle_tx, mut lifecycle_rx) = mpsc::channel::<LifecycleMsg>(LIFECYCLE_QUEUE_CAP);
+    let (pong_tx, mut pong_rx) = mpsc::channel::<ServerControl>(PONG_QUEUE_CAP);
+    let (stats_tx, mut stats_rx) = watch::channel::<Option<ServerControl>>(None);
+    let (reject_tx, reject_rx) = oneshot::channel::<String>();
+    let ctrl = ViewerControlTx {
+        lifecycle_tx,
+        pong_tx,
+        stats_tx,
+    };
+    let mut reject_tx_opt = Some(reject_tx);
+    let session_cancel = shared.cancel.child_token();
+    let initial_path = selected_connection_path(&conn);
+    let (viewer_id, welcome_state, viewer_count, reject_reason) = {
         let mut st = shared.state.lock().await;
         if st.viewers.len() >= shared.limits.max_viewers {
-            Err("Host viewer limit reached")
-        } else {
-            let viewer_id = st.next_viewer_id;
-            st.next_viewer_id = st.next_viewer_id.checked_add(1).unwrap_or(1);
-
-            let (video_cfg_tx, video_cfg_rx) = watch::channel(st.active_video.clone());
-            let (audio_cfg_tx, audio_cfg_rx) = watch::channel(st.active_audio.clone());
-            let (stats_tx, stats_rx) = watch::channel(None);
-            let initial_path = selected_connection_path(&conn);
-
-            st.viewers.insert(
-                viewer_id,
-                ViewerHandle {
-                    name: viewer_name.clone(),
-                    conn: conn.clone(),
-                    supported_video,
-                    video_cfg_tx,
-                    audio_cfg_tx,
-                    stats_tx,
-                    pong_tx,
-                    last_path: initial_path.clone(),
-                    rtt_ms: None,
-                    loss_permille: 0,
-                    jitter_ms: 0,
-                    recv_kbps: 0,
-                    dropped_frames: 0,
-                    decoded_fps: 0,
-                },
-            );
-
-            let vname = viewer_name.as_deref().unwrap_or("anonymous");
-            let switched = st.apply_codec_if_changed(&shared.codec_tx);
-            if let Some((prev, next)) = switched {
-                if next.codec != st.negotiator.preferred() {
-                    info!(
-                        "Auto-downgrading codec {} -> {} (Viewer #{viewer_id} ({vname}) lacks {}, gen {})",
-                        prev.display_name(),
-                        next.codec.display_name(),
-                        prev.display_name(),
-                        next.generation
-                    );
-                } else {
-                    info!(
-                        "Switching codec {} -> {} (gen {})",
-                        prev.display_name(),
-                        next.codec.display_name(),
-                        next.generation
-                    );
-                }
-            }
-            let trigger_pli = switched.is_none() && st.pli.should_trigger(Instant::now(), true);
-            let viewer_count = u16::try_from(st.viewers.len()).unwrap_or(u16::MAX);
-            let welcome = ServerControl::Welcome {
-                viewer_id,
-                active_video: st.active_video.clone(),
-                active_audio: st.active_audio.clone(),
-                viewer_count,
-            };
-            info!(
-                "Viewer #{viewer_id} ({vname}) joined ({viewer_count} total, codec {:?}, path {})",
-                st.active_codec,
-                initial_path.label()
-            );
-            match &initial_path {
-                ConnectionPath::Relay(_) => {
-                    warn!(
-                        "Viewer #{viewer_id} ({vname}) is connected via {} (direct hole-punching may upgrade or may be rate-limited)",
-                        initial_path.label()
-                    );
-                }
-                ConnectionPath::Unknown => {
-                    warn!("Viewer #{viewer_id} ({vname}) has no selected transport path yet");
-                }
-                ConnectionPath::Direct(_) | ConnectionPath::Custom(_) => {}
-            }
-            Ok((
-                viewer_id,
-                welcome,
-                trigger_pli,
-                video_cfg_rx,
-                audio_cfg_rx,
-                stats_rx,
-            ))
-        }
-    };
-    let (viewer_id, welcome, trigger_pli, mut video_cfg_rx, mut audio_cfg_rx, mut stats_rx) =
-        match reg_result {
-            Ok(v) => {
-                drop(permit);
-                v
-            }
-            Err(reason) => {
-                reject_connection(&conn, &mut send_ctrl, reason, wr_timeout).await;
-                drop(permit);
-                return Ok(());
-            }
-        };
-
-    // Unconditional cleanup wrapper guarantees `unregister_viewer` runs even if
-    // writing `Welcome` fails, writer times out, or viewer task is aborted.
-    let res = async {
-        if !send_control_timed(&mut send_ctrl, &welcome, wr_timeout).await {
+            drop(st);
+            reject_connection(
+                &conn,
+                &mut send_ctrl,
+                "host reached maximum viewer limit",
+                shared.limits.control_write_timeout,
+            )
+            .await;
             return Ok(());
         }
-        if trigger_pli {
-            let _ = shared.pli_tx.try_send(());
+        let compat_err = match &st.stream_state {
+            ServerStreamState::Standby => None,
+            ServerStreamState::Live(live) => {
+                check_viewer_codec_compatibility(live.video_codec, &supported_video).err()
+            }
+        };
+        if let Some(err) = compat_err {
+            (0, StreamWelcome::Standby, 0, Some(err.to_string()))
+        } else {
+            let Some(id) = st.allocate_viewer_id() else {
+                drop(st);
+                reject_connection(
+                    &conn,
+                    &mut send_ctrl,
+                    "viewer ID space exhausted",
+                    shared.limits.control_write_timeout,
+                )
+                .await;
+                return Ok(());
+            };
+            let handle = ViewerHandle {
+                name: viewer_name.clone(),
+                conn: conn.clone(),
+                supported_video: supported_video.clone(),
+                ctrl: ctrl.clone(),
+                reject_tx: reject_tx_opt.take(),
+                session_cancel: session_cancel.clone(),
+                media: None,
+                last_path: initial_path,
+                last_ping_at: None,
+                rtt_ms: None,
+                loss_permille: 0,
+                jitter_ms: 0,
+                recv_kbps: 0,
+                dropped_frames: 0,
+                decoded_fps: 0,
+            };
+            let welcome = st.welcome_for_current();
+            st.viewers.insert(id, handle);
+            (id, welcome, st.viewer_count_u16(), None)
         }
+    };
 
-        // Split reader and writer into sibling local futures owned by this task so
-        // `read_control_msg` is never dropped mid-frame by writer ticks, while still
-        // tearing down the viewer immediately if either side fails or times out.
-        // Note: `watch::channel(init)` already marks `init` as seen; do NOT call
-        // `borrow_and_update()` here or concurrent updates after unlocking are lost!
-        let reader = async {
-            loop {
-                let Ok(msg) = read_control_msg::<_, ClientControl>(&mut recv_ctrl).await else {
-                    break;
+    drop(permit);
+
+    if let Some(reason) = reject_reason {
+        reject_connection(
+            &conn,
+            &mut send_ctrl,
+            &reason,
+            shared.limits.control_write_timeout,
+        )
+        .await;
+        return Ok(());
+    }
+
+    // Complete Welcome write without truncating on session_cancel, then re-check membership.
+    let welcome = ServerControl::Welcome {
+        viewer_id,
+        state: welcome_state,
+        viewer_count,
+    };
+    if !send_control_timed(
+        &mut send_ctrl,
+        &welcome,
+        shared.limits.control_write_timeout,
+    )
+    .await
+    {
+        remove_viewer(&shared, viewer_id).await;
+        return Ok(());
+    }
+
+    let still_active = {
+        let mut st = shared.state.lock().await;
+        if session_cancel.is_cancelled() || !st.viewers.contains_key(&viewer_id) {
+            false
+        } else {
+            let live_media = match &st.stream_state {
+                ServerStreamState::Standby => None,
+                ServerStreamState::Live(live) => Some((live.session_epoch, live.audio.is_some())),
+            };
+            if let Some((epoch, with_audio)) = live_media {
+                let mut bg_tasks = std::mem::take(&mut st.bg_tasks);
+                if let Some(v) = st.viewers.get_mut(&viewer_id)
+                    && v.media.is_none()
+                {
+                    v.spawn_media_streams(epoch, with_audio, &mut bg_tasks);
+                }
+                st.bg_tasks = bg_tasks;
+            }
+            true
+        }
+    };
+    let mut reject_rx_opt = Some(reject_rx);
+    if !still_active {
+        if let Some(mut rx) = reject_rx_opt.take()
+            && let Ok(reason) = rx.try_recv()
+        {
+            reject_connection(
+                &conn,
+                &mut send_ctrl,
+                &reason,
+                shared.limits.control_write_timeout,
+            )
+            .await;
+            return Ok(());
+        }
+        let _ = send_ctrl.finish();
+        return Ok(());
+    }
+
+    info!(
+        "Viewer #{viewer_id} ({}) connected ({viewer_count} total)",
+        viewer_name.as_deref().unwrap_or("anonymous")
+    );
+
+    let (close_tx, mut close_rx) = watch::channel(false);
+    let write_timeout = shared.limits.control_write_timeout;
+    let writer_flush_bound = write_timeout.saturating_add(Duration::from_millis(750));
+    let writer_cancel = session_cancel.clone();
+    let writer_conn = conn.clone();
+    let writer_task = tokio::spawn(async move {
+        let mut reject_rx = reject_rx_opt;
+        loop {
+            tokio::select! {
+                biased;
+                res = async {
+                    match reject_rx.as_mut() {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                }, if reject_rx.is_some() => {
+                    match res {
+                        Ok(reason) => {
+                            reject_connection(&writer_conn, &mut send_ctrl, &reason, write_timeout).await;
+                            return WriterExit::Completed;
+                        }
+                        Err(_) => {
+                            reject_rx = None;
+                        }
+                    }
+                }
+                _ = writer_cancel.cancelled() => return WriterExit::Completed,
+                _ = close_rx.changed() => {
+                    if *close_rx.borrow() {
+                        return WriterExit::Completed;
+                    }
+                }
+                msg = lifecycle_rx.recv() => {
+                    let Some(m) = msg else { return WriterExit::Completed; };
+                    let wire_msg = m.into_server_control();
+                    if !send_control_timed(&mut send_ctrl, &wire_msg, write_timeout).await {
+                        writer_cancel.cancel();
+                        writer_conn.close(1u32.into(), b"control write failed");
+                        return WriterExit::WriteFailed;
+                    }
+                }
+                pong = pong_rx.recv() => {
+                    let Some(p) = pong else { return WriterExit::Completed; };
+                    if !send_control_timed(&mut send_ctrl, &p, write_timeout).await {
+                        writer_cancel.cancel();
+                        writer_conn.close(1u32.into(), b"control write failed");
+                        return WriterExit::WriteFailed;
+                    }
+                }
+                changed = stats_rx.changed() => {
+                    if changed.is_err() {
+                        return WriterExit::Completed;
+                    }
+                    let maybe_stats = stats_rx.borrow_and_update().clone();
+                    if let Some(s) = maybe_stats
+                        && !send_control_timed(&mut send_ctrl, &s, write_timeout).await
+                    {
+                        writer_cancel.cancel();
+                        writer_conn.close(1u32.into(), b"control write failed");
+                        return WriterExit::WriteFailed;
+                    }
+                }
+            }
+        }
+    });
+
+    loop {
+        tokio::select! {
+            _ = session_cancel.cancelled() => break,
+            res = read_control_msg::<_, ClientControl>(&mut recv_ctrl) => {
+                let msg = match res {
+                    Ok(m) => m,
+                    Err(err) => {
+                        debug!("Viewer #{viewer_id} control stream closed: {err}");
+                        break;
+                    }
                 };
                 match msg {
+                    ClientControl::Hello { .. } => {}
                     ClientControl::RequestKeyframe { .. } => {
-                        let trigger = shared
+                        let fire = shared
                             .state
                             .lock()
                             .await
-                            .pli
-                            .should_trigger(Instant::now(), false);
-                        if trigger {
+                            .request_keyframe_if_eligible(viewer_id, Instant::now());
+                        if fire {
                             let _ = shared.pli_tx.try_send(());
                         }
                     }
@@ -1056,86 +1282,60 @@ async fn handle_viewer_connection(
                             v.dropped_frames = dropped_frames;
                             v.decoded_fps = decoded_fps;
                         }
-                        st.abr.update_viewer(
-                            viewer_id,
-                            ViewerNetStats {
-                                rtt_ms,
-                                loss_permille,
-                                jitter_ms,
-                            },
-                            Instant::now(),
-                        );
                     }
                     ClientControl::Ping {
                         nonce,
                         client_time_us,
                     } => {
-                        let pong_sender = {
-                            let st = shared.state.lock().await;
-                            st.viewers.get(&viewer_id).map(|v| v.pong_tx.clone())
-                        };
-                        if let Some(tx) = pong_sender {
-                            let _ = tx.try_send(ServerControl::Pong {
+                        let allow = shared
+                            .state
+                            .lock()
+                            .await
+                            .record_ping_and_should_pong(viewer_id, Instant::now());
+                        if allow {
+                            ctrl.send_pong(ServerControl::Pong {
                                 nonce,
                                 client_time_us,
                                 server_time_us: now_unix_us(),
                             });
                         }
                     }
-                    ClientControl::Hello { .. } => {}
-                }
-            }
-        };
-
-        let writer = async {
-            loop {
-                tokio::select! {
-                    biased;
-
-                    // Prioritize reliable config channels over stats/pong.
-                    changed = video_cfg_rx.changed() => {
-                        if changed.is_err() { return false; }
-                        let Some(cfg) = video_cfg_rx.borrow_and_update().clone() else { continue; };
-                        if !send_control_timed(&mut send_ctrl, &ServerControl::VideoConfigChanged(cfg), wr_timeout).await {
-                            return true;
-                        }
-                    }
-                    changed = audio_cfg_rx.changed() => {
-                        if changed.is_err() { return false; }
-                        let cfg = audio_cfg_rx.borrow_and_update().clone();
-                        if !send_control_timed(&mut send_ctrl, &ServerControl::AudioConfigChanged(cfg), wr_timeout).await {
-                            return true;
-                        }
-                    }
-                    changed = stats_rx.changed() => {
-                        if changed.is_err() { return false; }
-                        let Some(s) = stats_rx.borrow_and_update().clone() else { continue; };
-                        if !send_control_timed(&mut send_ctrl, &s, wr_timeout).await {
-                            return true;
-                        }
-                    }
-                    pong = pong_rx.recv() => {
-                        let Some(p) = pong else { return false; };
-                        if !send_control_timed(&mut send_ctrl, &p, wr_timeout).await {
-                            return true;
-                        }
-                    }
-                }
-            }
-        };
-
-        tokio::select! {
-            _ = reader => {}
-            write_failed = writer => {
-                if write_failed {
-                    conn.close(2u32.into(), b"control write timeout");
                 }
             }
         }
-        Ok::<(), anyhow::Error>(())
     }
-    .await;
 
-    unregister_viewer(&shared, viewer_id).await;
-    res
+    let _ = close_tx.send(true);
+    let mut writer_task = writer_task;
+    match tokio::time::timeout(writer_flush_bound, &mut writer_task).await {
+        Ok(Ok(WriterExit::Completed)) => {}
+        Ok(Ok(WriterExit::WriteFailed)) => {
+            debug!("Viewer #{viewer_id} control writer exited after write failure/timeout");
+        }
+        Ok(Err(err)) => {
+            debug!("Viewer #{viewer_id} control writer panicked: {err}");
+        }
+        Err(_) => {
+            writer_task.abort();
+            let _ = writer_task.await;
+        }
+    }
+    remove_viewer(&shared, viewer_id).await;
+    Ok(())
 }
+
+async fn remove_viewer(shared: &Arc<ServerShared>, viewer_id: u32) {
+    let mut st = shared.state.lock().await;
+    if let Some(mut v) = st.viewers.remove(&viewer_id) {
+        v.close_media_streams();
+        v.session_cancel.cancel();
+        info!(
+            "Viewer #{viewer_id} ({}) disconnected ({} remaining)",
+            v.name.as_deref().unwrap_or("anonymous"),
+            st.viewers.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -6,6 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::codec::{AudioCodec, AudioConfig, VideoCodec, VideoConfig};
 use crate::decode_exact;
+use crate::media::SessionEpoch;
 use crate::ticket::SessionToken;
 
 pub const MAX_CONTROL_MSG_BYTES: usize = 64 * 1024;
@@ -15,7 +16,7 @@ pub const MAX_CODEC_LIST_LEN: usize = 8;
 pub const MAX_REJECT_REASON_BYTES: usize = 256;
 pub const MAX_CODEC_STRING_BYTES: usize = 64;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ControlValidationError {
     #[error("viewer_name exceeds limits")]
     InvalidViewerName,
@@ -25,6 +26,8 @@ pub enum ControlValidationError {
     InvalidLossPermille(u16),
     #[error("invalid VideoConfig field: {0}")]
     InvalidVideoConfig(&'static str),
+    #[error("VideoConfig does not match StreamWelcome::Live header field: {0}")]
+    MismatchedVideoConfig(&'static str),
     #[error("invalid AudioConfig field: {0}")]
     InvalidAudioConfig(&'static str),
     #[error("rejection reason exceeds {MAX_REJECT_REASON_BYTES} bytes")]
@@ -69,6 +72,19 @@ pub enum KeyframeReason {
     Manual,
 }
 
+/// Host streaming state delivered inside [`ServerControl::Welcome`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamWelcome {
+    Standby,
+    Live {
+        session_epoch: SessionEpoch,
+        video_codec: VideoCodec,
+        video_config: Option<VideoConfig>,
+        audio: Option<AudioConfig>,
+        audio_muted: bool,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientControl {
     Hello {
@@ -102,7 +118,7 @@ impl ValidateControl for ClientControl {
                 viewer_name,
                 supported_video,
                 supported_audio,
-                ..
+                session_token: _,
             } => {
                 if let Some(name) = viewer_name
                     && (name.len() > MAX_VIEWER_NAME_BYTES
@@ -133,15 +149,25 @@ impl ValidateControl for ClientControl {
 pub enum ServerControl {
     Welcome {
         viewer_id: u32,
-        active_video: Option<VideoConfig>,
-        active_audio: Option<AudioConfig>,
+        state: StreamWelcome,
         viewer_count: u16,
     },
     Rejected {
         reason: String,
     },
-    VideoConfigChanged(VideoConfig),
-    AudioConfigChanged(Option<AudioConfig>),
+    StreamStarted {
+        session_epoch: SessionEpoch,
+        video_codec: VideoCodec,
+        audio: Option<AudioConfig>,
+        audio_muted: bool,
+    },
+    VideoConfigReady(VideoConfig),
+    StreamStandby {
+        viewer_count: u16,
+    },
+    AudioMuteChanged {
+        muted: bool,
+    },
     Pong {
         nonce: u64,
         client_time_us: u64,
@@ -150,7 +176,8 @@ pub enum ServerControl {
     HostStats {
         active_bitrate_kbps: u32,
         viewer_count: u16,
-        active_codec: VideoCodec,
+        active_codec: Option<VideoCodec>,
+        audio_muted: bool,
     },
 }
 
@@ -158,27 +185,57 @@ impl ValidateControl for ServerControl {
     fn validate(&self) -> Result<(), ControlValidationError> {
         match self {
             Self::Welcome {
-                active_video,
-                active_audio,
-                ..
-            } => {
-                if let Some(v) = active_video {
-                    validate_video_config(v)?;
+                state,
+                viewer_id: _,
+                viewer_count: _,
+            } => match state {
+                StreamWelcome::Standby => Ok(()),
+                StreamWelcome::Live {
+                    video_config,
+                    audio,
+                    session_epoch,
+                    video_codec,
+                    audio_muted: _,
+                } => {
+                    if let Some(v) = video_config {
+                        validate_video_config(v)?;
+                        if v.codec != *video_codec {
+                            return Err(ControlValidationError::MismatchedVideoConfig("codec"));
+                        }
+                        if v.session_epoch != *session_epoch {
+                            return Err(ControlValidationError::MismatchedVideoConfig(
+                                "session_epoch",
+                            ));
+                        }
+                    }
+                    if let Some(a) = audio {
+                        validate_audio_config(a)?;
+                    }
+                    Ok(())
                 }
-                if let Some(a) = active_audio {
-                    validate_audio_config(a)?;
-                }
-                Ok(())
-            }
+            },
             Self::Rejected { reason } => {
                 if reason.len() > MAX_REJECT_REASON_BYTES {
                     return Err(ControlValidationError::ReasonTooLong);
                 }
                 Ok(())
             }
-            Self::VideoConfigChanged(v) => validate_video_config(v),
-            Self::AudioConfigChanged(Some(a)) => validate_audio_config(a),
-            Self::AudioConfigChanged(None) | Self::Pong { .. } | Self::HostStats { .. } => Ok(()),
+            Self::StreamStarted {
+                audio,
+                session_epoch: _,
+                video_codec: _,
+                audio_muted: _,
+            } => {
+                if let Some(a) = audio {
+                    validate_audio_config(a)?;
+                }
+                Ok(())
+            }
+            Self::VideoConfigReady(v) => validate_video_config(v),
+            Self::StreamStandby { .. }
+            | Self::AudioMuteChanged { .. }
+            | Self::Pong { .. }
+            | Self::HostStats { .. } => Ok(()),
         }
     }
 }
@@ -196,8 +253,13 @@ where
             "control message exceeds maximum size",
         ));
     }
-    let len = (payload.len() as u32).to_be_bytes();
-    writer.write_all(&len).await?;
+    let len_u32 = u32::try_from(payload.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "control message length overflow",
+        )
+    })?;
+    writer.write_all(&len_u32.to_be_bytes()).await?;
     writer.write_all(&payload).await?;
     writer.flush().await
 }
@@ -209,7 +271,12 @@ where
 {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
+    let len = usize::try_from(u32::from_be_bytes(len_buf)).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control message length overflow",
+        )
+    })?;
     if len == 0 || len > MAX_CONTROL_MSG_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -225,116 +292,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn control_msg_roundtrip() {
-        let (mut client, mut server) = tokio::io::duplex(4096);
-        let msg = ClientControl::Hello {
-            session_token: SessionToken::new([9u8; 16]),
-            viewer_name: Some("Alice".into()),
-            supported_video: vec![VideoCodec::Av1, VideoCodec::H264],
-            supported_audio: vec![AudioCodec::Opus],
-        };
-        write_control_msg(&mut client, &msg).await.unwrap();
-        let got: ClientControl = read_control_msg(&mut server).await.unwrap();
-        match got {
-            ClientControl::Hello {
-                session_token,
-                viewer_name,
-                supported_video,
-                supported_audio,
-            } => {
-                assert!(session_token.verify(&SessionToken::new([9u8; 16])));
-                assert_eq!(viewer_name.as_deref(), Some("Alice"));
-                assert_eq!(supported_video, vec![VideoCodec::Av1, VideoCodec::H264]);
-                assert_eq!(supported_audio, vec![AudioCodec::Opus]);
-            }
-            _ => panic!("unexpected variant"),
-        }
-    }
-
-    #[tokio::test]
-    async fn rejects_oversized_zero_trailing_and_invalid_control_msgs() {
-        // Zero length
-        let (mut c, mut s) = tokio::io::duplex(64);
-        c.write_all(&0u32.to_be_bytes()).await.unwrap();
-        assert_eq!(
-            read_control_msg::<_, ServerControl>(&mut s)
-                .await
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-
-        // Oversized length
-        let (mut c, mut s) = tokio::io::duplex(64);
-        c.write_all(&((MAX_CONTROL_MSG_BYTES as u32) + 1).to_be_bytes())
-            .await
-            .unwrap();
-        assert_eq!(
-            read_control_msg::<_, ServerControl>(&mut s)
-                .await
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-
-        // Trailing garbage byte
-        let (mut c, mut s) = tokio::io::duplex(128);
-        let mut raw = postcard::to_allocvec(&ClientControl::Ping {
-            nonce: 1,
-            client_time_us: 2,
-        })
-        .unwrap();
-        raw.push(0xAA);
-        c.write_all(&(raw.len() as u32).to_be_bytes())
-            .await
-            .unwrap();
-        c.write_all(&raw).await.unwrap();
-        assert_eq!(
-            read_control_msg::<_, ClientControl>(&mut s)
-                .await
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-
-        // Invalid semantic bounds
-        let bad_stats = ClientControl::ReceiverStats {
-            rtt_ms: Some(10),
-            loss_permille: 1001,
-            jitter_ms: 0,
-            recv_kbps: 0,
-            dropped_frames: 0,
-            decoded_fps: 0,
-        };
-        assert!(bad_stats.validate().is_err());
-
-        let bad_hello = ClientControl::Hello {
-            session_token: SessionToken::new([1u8; 16]),
-            viewer_name: Some("x".repeat(MAX_VIEWER_NAME_CHARS + 1)),
-            supported_video: vec![VideoCodec::Av1],
-            supported_audio: vec![],
-        };
-        assert!(bad_hello.validate().is_err());
-
-        let empty_video_hello = ClientControl::Hello {
-            session_token: SessionToken::new([1u8; 16]),
-            viewer_name: None,
-            supported_video: vec![],
-            supported_audio: vec![],
-        };
-        assert!(empty_video_hello.validate().is_err());
-
-        let bad_vcfg = ServerControl::VideoConfigChanged(VideoConfig {
-            codec: VideoCodec::Av1,
-            width: 0,
-            height: 720,
-            fps: 60,
-            codec_string: "av01.0.08M.08".into(),
-        });
-        assert!(bad_vcfg.validate().is_err());
-    }
-}
+mod tests;

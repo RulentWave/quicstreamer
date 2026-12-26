@@ -17,7 +17,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Test qs-proto and qs-receiver
         run: cargo test -p qs-proto -p qs-receiver
@@ -25,7 +25,9 @@ jobs:
         run: node --test crates/qs-receiver/tests/ui.test.mjs
       - name: Check qs-receiver dependency purity (Linux)
         if: runner.os == 'Linux'
-        run: "! cargo tree -p qs-receiver | grep -iE 'ratatui|crossterm|gstreamer|zbus|pipewire'"
+        run: |
+          tree="$(cargo tree -p qs-receiver)"
+          ! printf '%s\n' "$tree" | grep -qiE 'ratatui|crossterm|gstreamer|zbus|pipewire'
       - name: Build release receiver
         run: cargo build --release -p qs-receiver
 
@@ -33,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy, rustfmt
       - name: Install GStreamer development libraries
@@ -48,9 +50,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Strict clippy (production targets)
+        run: cargo clippy --lib --bins --all-features -- -D warnings -D clippy::wildcard_enum_match_arm -D clippy::match_wildcard_for_single_variants -D clippy::unwrap_used -D clippy::indexing_slicing
+      - name: Clippy (all targets)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Check full workspace
         run: cargo check --workspace --all-targets
       - name: Run unit and Iroh loopback integration tests (skipping GPU hardware pipeline tests)
         run: cargo test -p qs-proto -p qs-receiver && cargo test -p qs-sender -- --skip hardware_ --skip opusenc_
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings

@@ -2,7 +2,11 @@
 name = "qs-sender"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "quicstreamer-host"
@@ -21,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "signal", "process", "io-util"] }
+tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -33,6 +38,7 @@ ratatui.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 qs-receiver = { path = "../qs-receiver" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

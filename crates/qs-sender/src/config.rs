@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
+use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result};
-use qs_proto::{AbrConfig, BitrateMode, VideoCodec};
+use anyhow::{Context, Result, anyhow};
+use qs_proto::VideoCodec;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -10,6 +13,7 @@ pub const MIN_FPS: u32 = 1;
 pub const MAX_FPS: u32 = 240;
 pub const MIN_VIDEO_BITRATE_KBPS: u32 = 100;
 pub const MAX_VIDEO_BITRATE_KBPS: u32 = 2_048_000;
+pub const DEFAULT_VIDEO_BITRATE_KBPS: u32 = 8_000;
 pub const MIN_AUDIO_BITRATE_BPS: u32 = 4_000;
 pub const MAX_AUDIO_BITRATE_BPS: u32 = 650_000;
 pub const MIN_DIM: u32 = 128;
@@ -17,6 +21,8 @@ pub const MAX_AV1_WIDTH: u32 = 8192;
 pub const MAX_AV1_HEIGHT: u32 = 4352;
 pub const MAX_H264_DIM: u32 = 4096;
 pub const MAX_QP: u32 = 255;
+/// Hard upper bound on config file size read from disk (256 KiB).
+pub const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,7 +85,7 @@ pub enum OpusFrameMs {
 }
 
 impl OpusFrameMs {
-    pub fn try_from_u16(v: u16) -> Result<Self, ConfigValidationError> {
+    pub const fn try_from_u16(v: u16) -> Result<Self, ConfigValidationError> {
         match v {
             5 => Ok(Self::Ms5),
             10 => Ok(Self::Ms10),
@@ -113,20 +119,8 @@ pub enum ConfigValidationError {
         "dimensions ({w}x{h}) must be at least {MIN_DIM}x{MIN_DIM} and at most {MAX_AV1_WIDTH}x{MAX_AV1_HEIGHT}"
     )]
     InvalidDimensions { w: u32, h: u32 },
-    #[error(
-        "min_bitrate_kbps ({0}) must be in {MIN_VIDEO_BITRATE_KBPS}..={MAX_VIDEO_BITRATE_KBPS}"
-    )]
-    InvalidMinBitrate(u32),
-    #[error(
-        "max_bitrate_kbps ({0}) must be in {MIN_VIDEO_BITRATE_KBPS}..={MAX_VIDEO_BITRATE_KBPS}"
-    )]
-    InvalidMaxBitrate(u32),
-    #[error("min_bitrate_kbps ({min}) exceeds max_bitrate_kbps ({max})")]
-    BitrateRangeInverted { min: u32, max: u32 },
-    #[error(
-        "fixed_bitrate_kbps ({0}) must be in {MIN_VIDEO_BITRATE_KBPS}..={MAX_VIDEO_BITRATE_KBPS}"
-    )]
-    InvalidFixedBitrate(u32),
+    #[error("bitrate_kbps ({0}) must be in {MIN_VIDEO_BITRATE_KBPS}..={MAX_VIDEO_BITRATE_KBPS}")]
+    InvalidBitrate(u32),
     #[error("qp ({0}) must be in 0..={MAX_QP}")]
     InvalidQp(u32),
     #[error("audio_bitrate_bps ({0}) must be in {MIN_AUDIO_BITRATE_BPS}..={MAX_AUDIO_BITRATE_BPS}")]
@@ -137,19 +131,27 @@ pub enum ConfigValidationError {
     MissingAudioTarget,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EncoderProfile {
+    pub rate_control: Option<RateControlMode>,
+    pub qp: Option<u32>,
+    pub speed_preset: Option<u32>,
+}
+
+/// Host configuration persisted to TOML. Unknown legacy ABR keys are tolerated
+/// on deserialization so upgrading from older configs never fails.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostConfig {
     pub codec: VideoCodec,
     pub max_width: u32,
     pub max_height: u32,
     pub fps: u32,
-    pub bitrate_mode: BitrateMode,
-    pub fixed_bitrate_kbps: u32,
-    pub start_bitrate_kbps: u32,
-    pub min_bitrate_kbps: u32,
-    pub max_bitrate_kbps: u32,
+    #[serde(alias = "fixed_bitrate_kbps")]
+    pub bitrate_kbps: u32,
     pub encoder_overrides: BTreeMap<String, String>,
+    pub encoder_profiles: BTreeMap<String, EncoderProfile>,
     pub rate_control: RateControlMode,
     pub qp: Option<u32>,
     pub speed_preset: Option<u32>,
@@ -161,6 +163,33 @@ pub struct HostConfig {
     pub restore_token: Option<String>,
 }
 
+fn redacted_opt(v: &Option<String>) -> Option<&'static str> {
+    v.as_ref().map(|_| "[REDACTED]")
+}
+
+impl fmt::Debug for HostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostConfig")
+            .field("codec", &self.codec)
+            .field("max_width", &self.max_width)
+            .field("max_height", &self.max_height)
+            .field("fps", &self.fps)
+            .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("encoder_overrides", &self.encoder_overrides)
+            .field("encoder_profiles", &self.encoder_profiles)
+            .field("rate_control", &self.rate_control)
+            .field("qp", &self.qp)
+            .field("speed_preset", &self.speed_preset)
+            .field("audio_mode", &self.audio_mode)
+            .field("audio_target", &self.audio_target)
+            .field("audio_targets", &self.audio_targets)
+            .field("audio_bitrate_bps", &self.audio_bitrate_bps)
+            .field("opus_frame_ms", &self.opus_frame_ms)
+            .field("restore_token", &redacted_opt(&self.restore_token))
+            .finish()
+    }
+}
+
 impl Default for HostConfig {
     fn default() -> Self {
         Self {
@@ -168,12 +197,9 @@ impl Default for HostConfig {
             max_width: 1920,
             max_height: 1080,
             fps: 60,
-            bitrate_mode: BitrateMode::Abr,
-            fixed_bitrate_kbps: 6_000,
-            start_bitrate_kbps: 6_000,
-            min_bitrate_kbps: 1_500,
-            max_bitrate_kbps: 14_000,
+            bitrate_kbps: DEFAULT_VIDEO_BITRATE_KBPS,
             encoder_overrides: BTreeMap::new(),
+            encoder_profiles: BTreeMap::new(),
             rate_control: RateControlMode::Cbr,
             qp: None,
             speed_preset: None,
@@ -187,16 +213,15 @@ impl Default for HostConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ValidatedHostConfig {
     pub codec: VideoCodec,
     pub max_width: u32,
     pub max_height: u32,
     pub fps: u32,
-    pub bitrate_mode: BitrateMode,
-    pub fixed_bitrate_kbps: u32,
-    pub abr: AbrConfig,
+    pub bitrate_kbps: u32,
     pub encoder_overrides: BTreeMap<String, String>,
+    pub encoder_profiles: BTreeMap<String, EncoderProfile>,
     pub rate_control: RateControlMode,
     pub qp: Option<u32>,
     pub speed_preset: Option<u32>,
@@ -206,6 +231,29 @@ pub struct ValidatedHostConfig {
     pub audio_bitrate_bps: u32,
     pub opus_frame_ms: OpusFrameMs,
     pub restore_token: Option<String>,
+}
+
+impl fmt::Debug for ValidatedHostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidatedHostConfig")
+            .field("codec", &self.codec)
+            .field("max_width", &self.max_width)
+            .field("max_height", &self.max_height)
+            .field("fps", &self.fps)
+            .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("encoder_overrides", &self.encoder_overrides)
+            .field("encoder_profiles", &self.encoder_profiles)
+            .field("rate_control", &self.rate_control)
+            .field("qp", &self.qp)
+            .field("speed_preset", &self.speed_preset)
+            .field("audio_mode", &self.audio_mode)
+            .field("audio_target", &self.audio_target)
+            .field("audio_targets", &self.audio_targets)
+            .field("audio_bitrate_bps", &self.audio_bitrate_bps)
+            .field("opus_frame_ms", &self.opus_frame_ms)
+            .field("restore_token", &redacted_opt(&self.restore_token))
+            .finish()
+    }
 }
 
 impl HostConfig {
@@ -223,31 +271,20 @@ impl HostConfig {
                 h: self.max_height,
             });
         }
-        if !(MIN_VIDEO_BITRATE_KBPS..=MAX_VIDEO_BITRATE_KBPS).contains(&self.min_bitrate_kbps) {
-            return Err(ConfigValidationError::InvalidMinBitrate(
-                self.min_bitrate_kbps,
-            ));
-        }
-        if !(MIN_VIDEO_BITRATE_KBPS..=MAX_VIDEO_BITRATE_KBPS).contains(&self.max_bitrate_kbps) {
-            return Err(ConfigValidationError::InvalidMaxBitrate(
-                self.max_bitrate_kbps,
-            ));
-        }
-        if self.min_bitrate_kbps > self.max_bitrate_kbps {
-            return Err(ConfigValidationError::BitrateRangeInverted {
-                min: self.min_bitrate_kbps,
-                max: self.max_bitrate_kbps,
-            });
-        }
-        if !(MIN_VIDEO_BITRATE_KBPS..=MAX_VIDEO_BITRATE_KBPS).contains(&self.fixed_bitrate_kbps) {
-            return Err(ConfigValidationError::InvalidFixedBitrate(
-                self.fixed_bitrate_kbps,
-            ));
+        if !(MIN_VIDEO_BITRATE_KBPS..=MAX_VIDEO_BITRATE_KBPS).contains(&self.bitrate_kbps) {
+            return Err(ConfigValidationError::InvalidBitrate(self.bitrate_kbps));
         }
         if let Some(qp) = self.qp
             && qp > MAX_QP
         {
             return Err(ConfigValidationError::InvalidQp(qp));
+        }
+        for profile in self.encoder_profiles.values() {
+            if let Some(qp) = profile.qp
+                && qp > MAX_QP
+            {
+                return Err(ConfigValidationError::InvalidQp(qp));
+            }
         }
         if !(MIN_AUDIO_BITRATE_BPS..=MAX_AUDIO_BITRATE_BPS).contains(&self.audio_bitrate_bps) {
             return Err(ConfigValidationError::InvalidAudioBitrate(
@@ -277,22 +314,14 @@ impl HostConfig {
             return Err(ConfigValidationError::MissingAudioTarget);
         }
 
-        let abr = AbrConfig::new(
-            self.min_bitrate_kbps,
-            self.max_bitrate_kbps,
-            self.start_bitrate_kbps,
-        )
-        .expect("validated bitrate range");
-
         Ok(ValidatedHostConfig {
             codec: self.codec,
             max_width: self.max_width,
             max_height: self.max_height,
             fps: self.fps,
-            bitrate_mode: self.bitrate_mode,
-            fixed_bitrate_kbps: self.fixed_bitrate_kbps,
-            abr,
+            bitrate_kbps: self.bitrate_kbps,
             encoder_overrides: self.encoder_overrides.clone(),
+            encoder_profiles: self.encoder_profiles.clone(),
             rate_control: self.rate_control,
             qp: self.qp,
             speed_preset: self.speed_preset,
@@ -309,12 +338,53 @@ impl HostConfig {
         dirs::config_dir().map(|d| d.join("quicstreamer").join("config.toml"))
     }
 
+    /// Read and parse a config file bounded to [`MAX_CONFIG_BYTES`].
     pub fn load_from(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
+        // Pre-check metadata so FIFOs (named pipes) fail closed without blocking in open(2).
+        match std::fs::metadata(path) {
+            Ok(pre_meta) => {
+                if !pre_meta.is_file() {
+                    return Err(anyhow!(
+                        "config path {} is not a regular file",
+                        path.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to stat config {}", path.display()));
+            }
         }
-        let text = std::fs::read_to_string(path)
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to open config {}", path.display()));
+            }
+        };
+        let meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat config {}", path.display()))?;
+        if !meta.is_file() {
+            return Err(anyhow!(
+                "config path {} is not a regular file",
+                path.display()
+            ));
+        }
+        let mut buf = Vec::new();
+        file.take(MAX_CONFIG_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
             .with_context(|| format!("failed to read config {}", path.display()))?;
+        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_CONFIG_BYTES {
+            return Err(anyhow!(
+                "config file {} exceeds maximum size ({MAX_CONFIG_BYTES} bytes)",
+                path.display()
+            ));
+        }
+        let text = String::from_utf8(buf)
+            .with_context(|| format!("config file {} is not valid UTF-8", path.display()))?;
         let cfg: Self = toml::from_str(&text)
             .with_context(|| format!("failed to parse config {}", path.display()))?;
         Ok(cfg)
@@ -327,36 +397,11 @@ impl HostConfig {
         Self::load_from(&path)
     }
 
+    /// Write config atomically with `0o600` permissions on Unix so `restore_token`
+    /// is never world-readable.
     pub fn save_atomic_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create dir {}", parent.display()))?;
-        }
         let text = toml::to_string_pretty(self).context("failed to serialize config")?;
-        let tmp_name = format!(
-            ".{}.tmp.{}",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("config"),
-            std::process::id()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        let write_res = (|| -> Result<()> {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp_path)
-                .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&tmp_path, path)
-                .with_context(|| format!("failed to replace config {}", path.display()))?;
-            Ok(())
-        })();
-        if write_res.is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-        write_res
+        write_secret_atomic(path, text.as_bytes())
     }
 
     pub fn save(&self) -> Result<()> {
@@ -366,8 +411,7 @@ impl HostConfig {
         self.save_atomic_to(&path)
     }
 
-    /// Update only `restore_token` on disk without leaking one-shot CLI overrides
-    /// or mutating `disk_cfg` when persistence fails.
+    /// Update only `restore_token` on disk without mutating `disk_cfg` when persistence fails.
     pub fn update_restore_token_at(
         path: &Path,
         disk_cfg: &mut Self,
@@ -384,138 +428,102 @@ impl HostConfig {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    #[test]
-    fn config_toml_roundtrip_and_atomic_token_update() {
-        let mut encoder_overrides = BTreeMap::new();
-        encoder_overrides.insert("h264".into(), "vah264enc".into());
-        let mut cfg = HostConfig {
-            codec: VideoCodec::H264,
-            max_width: 2560,
-            max_height: 1440,
-            fps: 60,
-            bitrate_mode: BitrateMode::Fixed,
-            fixed_bitrate_kbps: 12_000,
-            start_bitrate_kbps: 8000,
-            min_bitrate_kbps: 2000,
-            max_bitrate_kbps: 18000,
-            encoder_overrides,
-            rate_control: RateControlMode::Vbr,
-            qp: Some(24),
-            speed_preset: Some(5),
-            audio_mode: AudioMode::Target,
-            audio_target: Some("easyeffects_sink".into()),
-            audio_targets: vec!["easyeffects_sink".into()],
-            audio_bitrate_bps: 160_000,
-            opus_frame_ms: 20,
-            restore_token: Some("tok123".into()),
-        };
-        let encoded = toml::to_string_pretty(&cfg).unwrap();
-        let decoded: HostConfig = toml::from_str(&encoded).unwrap();
-        assert_eq!(decoded, cfg);
+struct OwnedTempFile {
+    path: PathBuf,
+    persisted: bool,
+}
 
-        let dir = std::env::temp_dir().join(format!("qs_cfg_test_{}", std::process::id()));
-        let path = dir.join("config.toml");
-        cfg.save_atomic_to(&path).unwrap();
-        HostConfig::update_restore_token_at(&path, &mut cfg, Some("tok456".into())).unwrap();
-        let reloaded = HostConfig::load_from(&path).unwrap();
-        assert_eq!(reloaded.restore_token.as_deref(), Some("tok456"));
-        assert_eq!(reloaded.max_width, 2560);
-
-        // Unwritable path must not mutate disk_cfg.restore_token.
-        let mut unchanged = reloaded.clone();
-        let bad_path = dir.join("as_file");
-        std::fs::write(&bad_path, b"block").unwrap();
-        let impossible = bad_path.join("config.toml");
-        assert!(
-            HostConfig::update_restore_token_at(&impossible, &mut unchanged, Some("nope".into()))
-                .is_err()
-        );
-        assert_eq!(unchanged.restore_token.as_deref(), Some("tok456"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn validate_rejects_out_of_range_encoder_and_audio_params() {
-        let d = HostConfig::default();
-        assert!(d.validate().is_ok());
-
-        for bad_fps in [0, 241, u32::MAX] {
-            let mut c = d.clone();
-            c.fps = bad_fps;
-            assert!(c.validate().is_err(), "fps={bad_fps}");
-        }
-        for (w, h) in [
-            (0, 720),
-            (127, 720),
-            (1920, 127),
-            (8193, 1080),
-            (1920, 4353),
-        ] {
-            let mut c = d.clone();
-            c.max_width = w;
-            c.max_height = h;
-            assert!(c.validate().is_err(), "{w}x{h}");
-        }
-        {
-            let mut c = d.clone();
-            c.min_bitrate_kbps = 50;
-            assert!(c.validate().is_err());
-        }
-        {
-            let mut c = d.clone();
-            c.max_bitrate_kbps = MAX_VIDEO_BITRATE_KBPS + 1;
-            assert!(c.validate().is_err());
-        }
-        {
-            let mut c = d.clone();
-            c.min_bitrate_kbps = 8000;
-            c.max_bitrate_kbps = 4000;
-            assert!(c.validate().is_err());
-        }
-        for bad_abr in [3_999, 650_001, u32::MAX] {
-            let mut c = d.clone();
-            c.audio_bitrate_bps = bad_abr;
-            assert!(c.validate().is_err(), "audio_bitrate={bad_abr}");
-        }
-        for bad_ms in [0, 15, 25, 100] {
-            let mut c = d.clone();
-            c.opus_frame_ms = bad_ms;
-            assert!(c.validate().is_err(), "opus_frame_ms={bad_ms}");
-        }
-        {
-            let mut c = d.clone();
-            c.audio_mode = AudioMode::Target;
-            c.audio_target = Some("   ".into());
-            assert!(c.validate().is_err());
-        }
-        // Legacy configs with `exclude_apps` or `single_app` deserialize cleanly to `Prompt`,
-        // and omit new bitrate/encoder fields cleanly using defaults.
-        let legacy: HostConfig = toml::from_str("audio_mode = \"exclude_apps\"\n").unwrap();
-        assert_eq!(legacy.audio_mode, AudioMode::Prompt);
-        assert_eq!(legacy.bitrate_mode, BitrateMode::Abr);
-        assert_eq!(legacy.rate_control, RateControlMode::Cbr);
-        assert!(legacy.encoder_overrides.is_empty());
-        assert_eq!(legacy.qp, None);
-        assert_eq!(legacy.speed_preset, None);
-        let legacy_single: HostConfig = toml::from_str("audio_mode = \"single_app\"\n").unwrap();
-        assert_eq!(legacy_single.audio_mode, AudioMode::Prompt);
-        let fixed_cfg: HostConfig = toml::from_str("bitrate_mode = \"fixed\"\n").unwrap();
-        assert_eq!(fixed_cfg.bitrate_mode, BitrateMode::Fixed);
-        let abr_cfg: HostConfig = toml::from_str("bitrate_mode = \"abr\"\n").unwrap();
-        assert_eq!(abr_cfg.bitrate_mode, BitrateMode::Abr);
-        {
-            let mut c = d.clone();
-            c.fixed_bitrate_kbps = 50;
-            assert!(c.validate().is_err());
-        }
-        {
-            let mut c = d.clone();
-            c.qp = Some(256);
-            assert!(c.validate().is_err());
+impl Drop for OwnedTempFile {
+    fn drop(&mut self) {
+        if !self.persisted {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
+
+/// Write secret bytes atomically with `0o600` permissions on Unix using
+/// exclusive creation (`create_new(true)` / `O_CREAT | O_EXCL`), preventing
+/// symlink following and concurrent temp-file collisions.
+pub fn write_secret_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create dir {}", parent.display()))?;
+    }
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+
+    let mut opened: Option<(std::fs::File, OwnedTempFile)> = None;
+    for _ in 0..32u32 {
+        let seq = SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{base}.tmp.{pid}.{nanos}.{seq}");
+        let tmp_path = path.with_file_name(tmp_name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
+            Ok(file) => {
+                opened = Some((
+                    file,
+                    OwnedTempFile {
+                        path: tmp_path,
+                        persisted: false,
+                    },
+                ));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to create temp file {}", tmp_path.display()));
+            }
+        }
+    }
+    let (mut file, mut guard) = opened
+        .ok_or_else(|| anyhow!("failed to allocate unique temp file for {}", path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to chmod temp file {}", guard.path.display()))?;
+    }
+    file.write_all(bytes)
+        .with_context(|| format!("failed to write temp file {}", guard.path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("failed to sync temp file {}", guard.path.display()))?;
+    drop(file);
+    std::fs::rename(&guard.path, path)
+        .with_context(|| format!("failed to atomically replace {}", path.display()))?;
+    guard.persisted = true;
+    #[cfg(unix)]
+    {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            Some(_) | None => Path::new("."),
+        };
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

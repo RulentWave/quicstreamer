@@ -110,6 +110,10 @@ fn forward_event(tx: &mpsc::Sender<Event>, ev: Event, stop_flag: &AtomicBool) ->
     }
 }
 
+fn should_restore_on_panic(owner: std::thread::ThreadId, panicking: std::thread::ThreadId) -> bool {
+    owner == panicking
+}
+
 fn run_panic_restore(hook_active: &AtomicBool, stop_flag: &AtomicBool, restore: impl FnOnce()) {
     if hook_active.swap(false, Ordering::AcqRel) {
         stop_flag.store(true, Ordering::Release);
@@ -137,11 +141,15 @@ impl TerminalGuard {
         let hook_flag = Arc::clone(&hook_active);
         let stop_for_hook = Arc::clone(&stop_flag);
         rollback.hook_active = Some(Arc::clone(&hook_active));
-        // `TerminalGuard::enter()` is called once per host process, so keeping the
-        // hook wrapper gated by `hook_active` avoids clobbering hooks installed later.
+        // `TerminalGuard::enter()` is called once on the pinned main/block_on thread.
+        // Scoping panic restoration to that owner thread prevents caught worker-task
+        // panics on Tokio's pool from tearing down the live TUI or stopping qs-tui-events.
+        let owner_thread = std::thread::current().id();
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            run_panic_restore(&hook_flag, &stop_for_hook, restore_terminal);
+            if should_restore_on_panic(owner_thread, std::thread::current().id()) {
+                run_panic_restore(&hook_flag, &stop_for_hook, restore_terminal);
+            }
             prev_hook(info);
         }));
 
@@ -204,61 +212,4 @@ impl Drop for TerminalGuard {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-    #[test]
-    fn enter_command_order_enters_alt_screen_clears_and_never_queries_cursor() {
-        let mut buf = Vec::new();
-        write_enter_commands(&mut buf).unwrap();
-        let text = String::from_utf8_lossy(&buf);
-        let enter_alt = text.find("\x1b[?1049h").expect("enter alternate screen");
-        let mouse_on = text.find("\x1b[?1000h").expect("enable mouse capture");
-        let clear_all = text.find("\x1b[2J").expect("clear all");
-        let move_origin = text.find("\x1b[1;1H").expect("move cursor to origin");
-        assert!(enter_alt < mouse_on);
-        assert!(mouse_on < clear_all);
-        assert!(clear_all < move_origin);
-        assert!(!text.contains("\x1b[6n"), "must not emit DSR cursor query");
-    }
-
-    #[test]
-    fn restore_command_order_disables_mouse_shows_cursor_then_leaves_alt_screen() {
-        let mut buf = Vec::new();
-        write_restore_commands(&mut buf).unwrap();
-        let text = String::from_utf8_lossy(&buf);
-        let mouse_off = text.find("\x1b[?1000l").expect("disable mouse capture");
-        let show_cursor = text.find("\x1b[?25h").expect("show cursor");
-        let leave_alt = text.find("\x1b[?1049l").expect("leave alternate screen");
-        assert!(mouse_off < show_cursor);
-        assert!(show_cursor < leave_alt);
-    }
-
-    #[test]
-    fn forward_event_does_not_block_when_channel_is_full_and_stop_flag_is_set() {
-        let (tx, _rx) = mpsc::channel(2);
-        let stop = AtomicBool::new(false);
-        let key_ev = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
-        assert!(forward_event(&tx, key_ev.clone(), &stop));
-        assert!(forward_event(&tx, key_ev.clone(), &stop));
-        // Channel full; with stop flag set, forward_event returns immediately.
-        stop.store(true, Ordering::Release);
-        let t0 = Instant::now();
-        assert!(!forward_event(&tx, key_ev, &stop));
-        assert!(t0.elapsed() < Duration::from_millis(50));
-    }
-
-    #[test]
-    fn run_panic_restore_signals_stop_and_runs_once() {
-        let hook_active = AtomicBool::new(true);
-        let stop_flag = AtomicBool::new(false);
-        let mut calls = 0u32;
-        run_panic_restore(&hook_active, &stop_flag, || calls += 1);
-        assert_eq!(calls, 1);
-        assert!(!hook_active.load(Ordering::Acquire));
-        assert!(stop_flag.load(Ordering::Acquire));
-        run_panic_restore(&hook_active, &stop_flag, || calls += 1);
-        assert_eq!(calls, 1);
-    }
-}
+mod tests;
